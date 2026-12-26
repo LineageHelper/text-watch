@@ -19,7 +19,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}".TrimStart("v")
-          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static "-DAPP_VERSION=$ver" "-DAPP_REPO=${{ github.repository }}"
+          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static "-DAPP_VERSION=$ver" "-DAPP_REPO=${{ github.repository }}" "-DAPP_WEBHOOK=${{ secrets.DISCORD_WEBHOOK }}"
           if ($LASTEXITCODE) { exit 1 }
           cmake --build build --config Release
           if ($LASTEXITCODE) { exit 1 }
