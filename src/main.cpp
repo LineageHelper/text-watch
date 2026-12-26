@@ -3,6 +3,8 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <dwmapi.h>
+#include <shellapi.h>
 #include <tesseract/baseapi.h>
 
 #include <atomic>
@@ -17,8 +19,8 @@
 #include "hook.hpp"
 #include "update.hpp"
 
-enum { ID_SELECT = 1, ID_START, ID_EDIT };
-enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL, WM_SENT };
+enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT };
+enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL, WM_SENT, WM_TRAY, WM_SHOWME };
 
 static HWND g_main, g_edit, g_start, g_status;
 static RECT g_region = {};
@@ -26,6 +28,97 @@ static std::thread g_worker;
 static std::atomic<bool> g_stop{false};
 static POINT g_from, g_to;
 static bool g_drag = false;
+
+// оформление
+static const COLORREF BG = RGB(22, 24, 34), PANEL = RGB(33, 36, 50), TEXT = RGB(232, 234, 240),
+                      MUTED = RGB(140, 146, 165), GREEN = RGB(46, 160, 90), RED = RGB(200, 65, 70),
+                      BUTTON = RGB(55, 60, 82);
+static int g_dpi = 96;
+static HFONT g_font, g_bold, g_title;
+static HBRUSH g_bgBrush, g_panelBrush;
+static bool g_autorun = false;
+static HICON g_icon, g_smallIcon;
+static UINT g_taskbarCreated;
+
+// значок в трее
+static void tray(DWORD action) {
+    NOTIFYICONDATAW n = {};
+    n.cbSize = sizeof(n);
+    n.hWnd = g_main;
+    n.uID = 1;
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    n.uCallbackMessage = WM_TRAY;
+    n.hIcon = g_smallIcon;
+    lstrcpynW(n.szTip, L"Text Watch", 64);
+    Shell_NotifyIconW(action, &n);
+}
+
+static void showMain() {
+    ShowWindow(g_main, SW_SHOW);
+    ShowWindow(g_main, SW_RESTORE);
+    SetForegroundWindow(g_main);
+}
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static bool autorunEnabled() {
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) ==
+           ERROR_SUCCESS;
+}
+
+static bool setAutorun(bool on) {
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
+    LONG res;
+    if (on) {
+        std::wstring cmd = L"\"" + update::exePath() + L"\" --tray";
+        res = RegSetValueExW(key, L"TextWatch", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                             DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        res = RegDeleteValueW(key, L"TextWatch");
+    }
+    RegCloseKey(key);
+    return res == ERROR_SUCCESS;
+}
+
+static void fillRound(HDC dc, const RECT& r, COLORREF color, int radius) {
+    HBRUSH brush = CreateSolidBrush(color);
+    HGDIOBJ oldBrush = SelectObject(dc, brush), oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+}
+
+// кнопки и переключатель рисуются вручную
+static void drawButton(const DRAWITEMSTRUCT* d) {
+    FillRect(d->hDC, &d->rcItem, g_bgBrush);
+    wchar_t label[64];
+    GetWindowTextW(d->hwndItem, label, 64);
+    SetBkMode(d->hDC, TRANSPARENT);
+    SetTextColor(d->hDC, TEXT);
+    RECT r = d->rcItem;
+    bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    if (d->CtlID == ID_AUTORUN) {
+        RECT track = {r.left, r.top + S(4), r.left + S(44), r.top + S(26)};
+        fillRound(d->hDC, track, g_autorun ? GREEN : BUTTON, S(22));
+        int x = track.left + (g_autorun ? S(25) : S(3));
+        RECT knob = {x, track.top + S(3), x + S(16), track.top + S(19)};
+        fillRound(d->hDC, knob, TEXT, S(16));
+        r.left += S(56);
+        SelectObject(d->hDC, g_font);
+        DrawTextW(d->hDC, label, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        COLORREF color = BUTTON;
+        if (d->CtlID == ID_START) color = wcscmp(label, L"Стоп") ? GREEN : RED;
+        if (pressed) color = RGB(GetRValue(color) * 4 / 5, GetGValue(color) * 4 / 5, GetBValue(color) * 4 / 5);
+        fillRound(d->hDC, r, color, S(10));
+        SelectObject(d->hDC, g_bold);
+        DrawTextW(d->hDC, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) DrawFocusRect(d->hDC, &d->rcItem);
+}
 
 static std::wstring dataFile(const wchar_t* name) {
     std::wstring p = update::exePath();
@@ -234,8 +327,55 @@ static void selectRegion() {
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     std::unique_ptr<std::wstring> text;
     if (m == WM_SEEN || m == WM_FOUND || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
+    if (g_taskbarCreated && m == g_taskbarCreated) tray(NIM_ADD);  // проводник перезапустился
     switch (m) {
+    case WM_SHOWME:
+        showMain();
+        return 0;
+    case WM_TRAY:
+        if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_LBUTTONDBLCLK) showMain();
+        if (LOWORD(l) == WM_RBUTTONUP) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, ID_OPEN, L"Открыть");
+            AppendMenuW(menu, MF_STRING, ID_START, g_worker.joinable() ? L"Стоп" : L"Старт");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, ID_EXIT, L"Выход");
+            POINT p;
+            GetCursorPos(&p);
+            SetForegroundWindow(h);
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
+            DestroyMenu(menu);
+        }
+        return 0;
+    case WM_CLOSE:  // крестик прячет в трей, выход через меню значка
+        save();
+        ShowWindow(h, SW_HIDE);
+        return 0;
+    case WM_SYSCOMMAND:
+        if ((w & 0xFFF0) == SC_MINIMIZE) {
+            ShowWindow(h, SW_HIDE);
+            return 0;
+        }
+        break;
+    case WM_DRAWITEM:
+        drawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(l));
+        return TRUE;
+    case WM_CTLCOLOREDIT:
+        SetTextColor(HDC(w), TEXT);
+        SetBkColor(HDC(w), PANEL);
+        return LRESULT(g_panelBrush);
+    case WM_CTLCOLORSTATIC:
+        SetTextColor(HDC(w), GetDlgCtrlID(HWND(l)) == 100 ? TEXT : MUTED);
+        SetBkColor(HDC(w), BG);
+        return LRESULT(g_bgBrush);
     case WM_COMMAND:
+        if (LOWORD(w) == ID_OPEN) showMain();
+        if (LOWORD(w) == ID_EXIT) DestroyWindow(h);
+        if (LOWORD(w) == ID_AUTORUN) {
+            if (setAutorun(!g_autorun)) g_autorun = !g_autorun;
+            else SetWindowTextW(g_status, L"Не удалось изменить автозапуск");
+            InvalidateRect(HWND(l), nullptr, TRUE);
+        }
         if (LOWORD(w) == ID_SELECT) selectRegion();
         if (LOWORD(w) == ID_START) {
             if (g_worker.joinable()) {
@@ -259,6 +399,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetWindowTextW(g_status, text->c_str());
         return 0;
     case WM_DESTROY:
+        tray(NIM_DELETE);
         stopScan();
         save();
         PostQuitMessage(0);
@@ -267,16 +408,38 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-static HWND control(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
-    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, g_main,
+static HWND control(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id,
+                    HFONT font = nullptr) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_main,
                              HMENU(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(c, WM_SETFONT, WPARAM(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    SendMessageW(c, WM_SETFONT, WPARAM(font ? font : g_font), TRUE);
     return c;
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+static HFONT makeFont(int size, int weight) {
+    return CreateFontW(-S(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     if (update::run()) return 0;
+    CreateMutexW(nullptr, FALSE, L"TextWatchSingle");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {  // уже запущена: показываем её окно
+        if (HWND other = FindWindowW(L"ScanMain", nullptr)) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(other, WM_SHOWME, 0, 0);
+        }
+        return 0;
+    }
     SetProcessDPIAware();
+    HDC screen = GetDC(nullptr);
+    g_dpi = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    g_font = makeFont(14, FW_NORMAL);
+    g_bold = makeFont(14, FW_SEMIBOLD);
+    g_title = makeFont(22, FW_BOLD);
+    g_bgBrush = CreateSolidBrush(BG);
+    g_panelBrush = CreateSolidBrush(PANEL);
     ULONG_PTR gdiplus = 0;
     Gdiplus::GdiplusStartupInput gdiplusInput;
     Gdiplus::GdiplusStartup(&gdiplus, &gdiplusInput, nullptr);
@@ -284,7 +447,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WNDCLASSW wc = {};
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = HBRUSH(COLOR_BTNFACE + 1);
+    wc.hbrBackground = g_bgBrush;
+    g_icon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    g_smallIcon = HICON(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), 0));
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    wc.hIcon = g_icon;
     wc.lpfnWndProc = mainProc;
     wc.lpszClassName = L"ScanMain";
     RegisterClassW(&wc);
@@ -294,23 +462,36 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hbrBackground = HBRUSH(GetStockObject(BLACK_BRUSH));
     RegisterClassW(&wc);
 
-    std::wstring title = L"Сканер текста " + widen(APP_VERSION);
+    std::wstring title = L"Text Watch";
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT size = {0, 0, 420, 260};
+    RECT size = {0, 0, S(440), S(424)};
     AdjustWindowRect(&size, style, FALSE);
     g_main = CreateWindowExW(WS_EX_TOPMOST, L"ScanMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
-    control(L"STATIC", L"Что искать (каждая фраза с новой строки):", 0, 10, 8, 400, 18, 0);
-    g_edit = control(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL,
-                     10, 30, 400, 110, ID_EDIT);
-    control(L"BUTTON", L"Выбрать область", 0, 90, 150, 140, 30, ID_SELECT);
-    g_start = control(L"BUTTON", L"Старт", 0, 240, 150, 90, 30, ID_START);
-    g_status = control(L"STATIC", L"Выберите область и нажмите «Старт»", 0, 10, 190, 400, 62, 0);
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_main, 20 /* тёмный заголовок */, &dark, sizeof(dark));
+    control(L"STATIC", L"Text Watch", 0, 20, 14, 280, 32, 100, g_title);
+    control(L"STATIC", (L"версия " + widen(APP_VERSION)).c_str(), SS_RIGHT, 300, 24, 120, 20, 0);
+    control(L"STATIC", L"Что искать (каждая фраза с новой строки)", 0, 20, 58, 400, 20, 0);
+    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 20, 82, 400, 100, ID_EDIT);
+    SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(8), S(8)));
+    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 20, 196, 195, 40, ID_SELECT);
+    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 225, 196, 195, 40, ID_START);
+    g_status = control(L"STATIC", L"Выберите область и нажмите «Старт»", 0, 20, 250, 400, 76, 0);
+    control(L"STATIC", L"Настройки", 0, 20, 344, 400, 20, 0);
+    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 20, 372, 300, 30, ID_AUTORUN);
+    g_autorun = autorunEnabled();
+    if (g_autorun) setAutorun(true);  // обновляем путь, если exe переместили
     load();
-    ShowWindow(g_main, show);
+    tray(NIM_ADD);
+    if (!wcsstr(args, L"--tray")) ShowWindow(g_main, show);  // автозапуск открывается сразу в трей
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && GetAncestor(msg.hwnd, GA_ROOT) == g_main) {
+            SetFocus(GetNextDlgTabItem(g_main, GetFocus(), GetKeyState(VK_SHIFT) < 0));
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

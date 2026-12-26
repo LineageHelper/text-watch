@@ -103,7 +103,7 @@ inline bool run() {
     }
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
-    std::wstring cmd = L"\"" + self + L"\"";
+    std::wstring cmd = GetCommandLineW();  // сохраняем параметры запуска
     if (!CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
         return false;
     CloseHandle(pi.hThread);
