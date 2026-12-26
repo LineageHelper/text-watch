@@ -12,7 +12,7 @@ set(APP_WEBHOOK "" CACHE STRING "вебхук Discord")
 find_package(Tesseract CONFIG REQUIRED)
 
 # rus.traineddata (из tesseract-ocr/tessdata_fast) встраивается в exe
-file(WRITE ${CMAKE_BINARY_DIR}/model.rc "1 ICON \"${CMAKE_SOURCE_DIR}/src/app.ico\"\nRUS RCDATA \"${CMAKE_SOURCE_DIR}/rus.traineddata\"\n")
+file(WRITE ${CMAKE_BINARY_DIR}/model.rc "1 ICON \"${CMAKE_SOURCE_DIR}/src/app.ico\"\nRUS RCDATA \"${CMAKE_SOURCE_DIR}/rus.traineddata\"\nENG RCDATA \"${CMAKE_SOURCE_DIR}/eng.traineddata\"\n")
 
 add_executable(scanner WIN32 src/main.cpp ${CMAKE_BINARY_DIR}/model.rc)
 target_compile_definitions(scanner PRIVATE UNICODE _UNICODE APP_VERSION="${APP_VERSION}" APP_REPO="${APP_REPO}" APP_WEBHOOK="${APP_WEBHOOK}")
