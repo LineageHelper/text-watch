@@ -5,6 +5,7 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <tesseract/baseapi.h>
 
 #include <atomic>
@@ -22,12 +23,16 @@
 #include "hook.hpp"
 #include "update.hpp"
 
-enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT };
+enum { ID_SELECT = 1, ID_AUTORUN, ID_OPEN, ID_EXIT };
 enum { WM_FAIL = WM_APP + 1, WM_TRAY, WM_SHOWME, WM_UPDATED };
-enum { TIMER_UPDATE = 1 };
+enum { TIMER_UPDATE = 1, TIMER_GAME = 2 };
+// Фразы для поиска зашиты в программу. Чтобы добавить ещё, впишите через запятую.
+static const wchar_t* const PHRASES[] = {L"Ваша база была атакована!"};
 static const UINT UPDATE_EVERY = 60 * 60 * 1000;  // проверка обновлений раз в час
 
-static HWND g_main, g_edit, g_start;
+static HWND g_main;
+static bool g_game = false;    // запущена ли игра
+static bool g_failed = false;  // распознавание не запустилось, не повторяем
 static RECT g_region = {};
 static std::thread g_worker;
 static std::atomic<bool> g_stop{false};
@@ -35,13 +40,13 @@ static POINT g_from, g_to;
 static bool g_drag = false;
 
 // оформление
-static const COLORREF BG = RGB(15, 17, 26), PANEL = RGB(26, 29, 43), FIELD = RGB(19, 21, 32),
+static const COLORREF BG = RGB(15, 17, 26), PANEL = RGB(26, 29, 43),
                       LINE = RGB(45, 49, 70), TEXT = RGB(236, 238, 246), MUTED = RGB(134, 141, 166),
                       ACCENT = RGB(124, 108, 255);
 static HWND g_hover;
 static int g_dpi = 96;
 static HFONT g_font, g_bold, g_title, g_small;
-static HBRUSH g_bgBrush, g_panelBrush, g_fieldBrush;
+static HBRUSH g_bgBrush, g_panelBrush;
 static bool g_autorun = false;
 static HICON g_icon, g_smallIcon;
 static UINT g_taskbarCreated;
@@ -111,27 +116,14 @@ static std::string narrow(const std::wstring& w) {
     return s;
 }
 
-static std::wstring editText(HWND edit) {
-    std::wstring s(GetWindowTextLengthW(edit) + 1, 0);
-    s.resize(GetWindowTextW(edit, s.data(), int(s.size())));
-    return s;
-}
-
 static void save() {
     std::ofstream(dataFile(L"region.txt").c_str())
         << g_region.left << ' ' << g_region.top << ' ' << g_region.right << ' ' << g_region.bottom;
-    std::ofstream(dataFile(L"phrases.txt").c_str(), std::ios::binary) << narrow(editText(g_edit));
 }
 
 static void load() {
     std::ifstream r(dataFile(L"region.txt").c_str());
     if (!(r >> g_region.left >> g_region.top >> g_region.right >> g_region.bottom)) g_region = {};
-    std::ifstream p(dataFile(L"phrases.txt").c_str(), std::ios::binary);
-    std::stringstream ss;
-    ss << p.rdbuf();
-    std::wstring text = widen(ss.str());
-    if (text.empty()) text = L"Претензия выиграла\r\nКонфликт начнется";
-    SetWindowTextW(g_edit, text.c_str());
 }
 
 // Снимок области в BGRA.
@@ -271,24 +263,44 @@ static void error(const wchar_t* text) {
 static void stopScan() {
     g_stop = true;
     if (g_worker.joinable()) g_worker.join();
-    SetWindowTextW(g_start, L"Старт");
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
 static void startScan() {
-    std::vector<std::wstring> phrases;
-    std::wstringstream ss(editText(g_edit));
-    for (std::wstring line; std::getline(ss, line);)
-        if (!core::normalize(line).empty()) phrases.push_back(line);
-    if (IsRectEmpty(&g_region)) {
-        error(L"Выберите область");
-        return;
-    }
+    std::vector<std::wstring> phrases(std::begin(PHRASES), std::end(PHRASES));
     save();
     g_stop = false;
     g_worker = std::thread(scan, g_region, phrases, hook::url.open());
-    SetWindowTextW(g_start, L"Стоп");
     InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Игра запущена, если есть процесс вида ROB RUN.exe (регистр, пробелы, дефисы не важны).
+static bool gameRunning() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return g_game;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    for (BOOL ok = Process32FirstW(snap, &entry); ok && !found; ok = Process32NextW(snap, &entry)) {
+        std::wstring name;
+        for (const wchar_t* c = entry.szExeFile; *c; ++c)
+            if (*c != L' ' && *c != L'_' && *c != L'-') name += wchar_t(towlower(*c));
+        found = name.rfind(L"robrun", 0) == 0 && name.find(L"launcher") == std::wstring::npos;
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// Включает слежение вместе с игрой и выключает, когда её закрыли.
+static void watch() {
+    if (FindWindowW(L"ScanOverlay", nullptr)) return;  // пользователь выделяет область
+    bool game = gameRunning();
+    bool changed = game != g_game;
+    g_game = game;
+    bool need = game && !IsRectEmpty(&g_region) && !g_failed;
+    if (need && !g_worker.joinable()) startScan();
+    if (!need && g_worker.joinable()) stopScan();
+    if (changed) InvalidateRect(g_main, nullptr, FALSE);
 }
 
 static RECT dragRect() {
@@ -322,6 +334,7 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 save();
             }
             DestroyWindow(h);
+            InvalidateRect(g_main, nullptr, FALSE);
         }
         return 0;
     case WM_KEYDOWN:
@@ -343,6 +356,7 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static void selectRegion() {
     stopScan();
+    g_failed = false;
     g_drag = false;
     HWND o = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"ScanOverlay", L"", WS_POPUP,
                              GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -410,12 +424,6 @@ static void drawButton(const DRAWITEMSTRUCT* d) {
     } else {
         FillRect(dc, &all, g_bgBrush);
         COLORREF top = RGB(40, 44, 66), bottom = RGB(33, 36, 55), border = LINE;
-        if (d->CtlID == ID_START) {
-            bool stop = wcscmp(text, L"Стоп") == 0;
-            top = stop ? RGB(232, 86, 106) : RGB(52, 199, 123);
-            bottom = stop ? RGB(190, 52, 86) : RGB(32, 150, 100);
-            border = top;
-        }
         if (hover) {  // подсветка под курсором
             auto lighter = [](COLORREF c) {
                 return RGB(std::min(255, GetRValue(c) + 24), std::min(255, GetGValue(c) + 24),
@@ -423,7 +431,7 @@ static void drawButton(const DRAWITEMSTRUCT* d) {
             };
             top = lighter(top);
             bottom = lighter(bottom);
-            border = d->CtlID == ID_START ? TEXT : ACCENT;
+            border = ACCENT;
         }
         if (pressed) std::swap(top, bottom);
         RECT r = {S(2), S(2), w - S(2), h - S(2)};
@@ -473,13 +481,14 @@ static void paintMain(HWND h) {
     COLORREF state = on ? RGB(52, 199, 123) : MUTED;
     box(dc, rc(306, 10, 118, 28), S(13), PANEL, PANEL, state, 140);
     box(dc, rc(318, 20, 9, 9), S(4), state, state, state);
-    label(dc, on ? L"Работает" : L"Остановлено", rc(332, 10, 90, 28), g_small, state, DT_LEFT);
+    label(dc, on ? L"Работает" : L"Ожидание", rc(332, 10, 90, 28), g_small, state, DT_LEFT);
 
-    box(dc, rc(16, 48, 408, 142), S(14), PANEL, PANEL, LINE);
-    label(dc, L"ФРАЗЫ ДЛЯ ПОИСКА  ·  каждая с новой строки", rc(30, 56, 380, 22), g_small, MUTED, DT_LEFT);
-    box(dc, rc(28, 82, 384, 96), S(9), FIELD, FIELD, GetFocus() == g_edit ? ACCENT : LINE);
+    const wchar_t* game = IsRectEmpty(&g_region) ? L"Выберите область"
+                          : g_game              ? L"ROB RUN запущен"
+                                                : L"ROB RUN не запущен";
+    label(dc, game, rc(20, 10, 270, 28), g_small, MUTED, DT_LEFT);
 
-    box(dc, rc(16, 260, 408, 56), S(14), PANEL, PANEL, LINE);
+    box(dc, rc(16, 112, 408, 56), S(14), PANEL, PANEL, LINE);
     BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -493,6 +502,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_taskbarCreated && m == g_taskbarCreated) tray(NIM_ADD);  // проводник перезапустился
     switch (m) {
     case WM_TIMER:
+        if (w == TIMER_GAME) watch();
         if (w == WM_UPDATED) {
             KillTimer(h, w);
             PostMessageW(h, WM_UPDATED, 0, 0);
@@ -513,7 +523,6 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         g_restart = L"\"" + update::exePath() + L"\"";
         if (!IsWindowVisible(h)) g_restart += L" --tray";
-        if (g_worker.joinable()) g_restart += L" --scan";
         DestroyWindow(h);
         return 0;
     case WM_SHOWME:
@@ -524,7 +533,6 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, ID_OPEN, L"Открыть");
-            AppendMenuW(menu, MF_STRING, ID_START, g_worker.joinable() ? L"Стоп" : L"Старт");
             AppendMenuW(menu, MF_STRING | (g_autorun ? MF_CHECKED : 0), ID_AUTORUN, L"Запускать вместе с Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, ID_EXIT, L"Выход");
@@ -553,16 +561,11 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
-    case WM_CTLCOLOREDIT:
-        SetTextColor(HDC(w), TEXT);
-        SetBkColor(HDC(w), FIELD);
-        return LRESULT(g_fieldBrush);
     case WM_CTLCOLORSTATIC:
         SetTextColor(HDC(w), TEXT);
         SetBkColor(HDC(w), PANEL);
         return LRESULT(g_panelBrush);
     case WM_COMMAND:
-        if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(h, nullptr, FALSE);
         if (LOWORD(w) == ID_OPEN) showMain();
         if (LOWORD(w) == ID_EXIT) DestroyWindow(h);
         if (LOWORD(w) == ID_AUTORUN) {
@@ -571,15 +574,9 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(GetDlgItem(h, ID_AUTORUN), nullptr, TRUE);  // команда могла прийти из трея
         }
         if (LOWORD(w) == ID_SELECT) selectRegion();
-        if (LOWORD(w) == ID_START) {
-            if (g_worker.joinable()) {
-                stopScan();
-            } else {
-                startScan();
-            }
-        }
         return 0;
     case WM_FAIL:
+        g_failed = true;
         stopScan();
         error(text->c_str());
         return 0;
@@ -628,7 +625,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     g_small = makeFont(12, FW_SEMIBOLD);
     g_bgBrush = CreateSolidBrush(BG);
     g_panelBrush = CreateSolidBrush(PANEL);
-    g_fieldBrush = CreateSolidBrush(FIELD);
     ULONG_PTR gdiplus = 0;
     Gdiplus::GdiplusStartupInput gdiplusInput;
     Gdiplus::GdiplusStartup(&gdiplus, &gdiplusInput, nullptr);
@@ -653,16 +649,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
 
     std::wstring title = L"RR Raid Ping  ·  версия " + widen(APP_VERSION);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT size = {0, 0, S(440), S(332)};
+    RECT size = {0, 0, S(440), S(184)};
     AdjustWindowRect(&size, style, FALSE);
     g_main = CreateWindowExW(WS_EX_TOPMOST, L"ScanMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_main, 20 /* тёмный заголовок */, &dark, sizeof(dark));
-    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 36, 88, 368, 84, ID_EDIT);
-    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 200, 202, 48, ID_SELECT);
-    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 200, 202, 48, ID_START);
-    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 266, 396, 44, ID_AUTORUN);
+    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 52, 412, 48, ID_SELECT);
+    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 118, 396, 44, ID_AUTORUN);
     // перенос автозапуска, включённого под прежним названием
     if (RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch") == ERROR_SUCCESS) setAutorun(true);
     g_autorun = autorunEnabled();
@@ -670,8 +664,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     load();
     tray(NIM_ADD);
     if (!wcsstr(args, L"--tray")) ShowWindow(g_main, show);  // автозапуск открывается сразу в трей
-    if (wcsstr(args, L"--scan")) startScan();                // продолжаем после обновления
     SetTimer(g_main, TIMER_UPDATE, UPDATE_EVERY, nullptr);
+    SetTimer(g_main, TIMER_GAME, 3000, nullptr);
+    watch();
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
