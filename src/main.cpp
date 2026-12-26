@@ -161,10 +161,10 @@ static void post(UINT msg, const std::wstring& s) {
     if (!PostMessageW(g_main, msg, 0, LPARAM(copy))) delete copy;
 }
 
-// Ник читаем двумя моделями (латиница и кириллица) и берём ту, что увереннее.
+// Ник читаем двумя моделями. Кириллицу берём, только если русская модель уверена: латинские ники
+// она тоже «читает», но кириллицей и неуверенно.
 static std::wstring readNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, const RECT& screen,
-                             int x, int y, double k) {
-    nick::Box box = nick::area(x, y, k);
+                             const nick::Box& box) {
     RECT r = {std::max(0, box.x), std::max(0, box.y), std::min(int(screen.right), box.x + box.w),
               std::min(int(screen.bottom), box.y + box.h)};
     if (r.right - r.left < 20 || r.bottom - r.top < 8) return L"";
@@ -172,7 +172,6 @@ static std::wstring readNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI
     if (px.empty()) return L"";
     auto img = nick::prepare(px.data(), r.right - r.left, r.bottom - r.top);
     std::wstring best;
-    int bestConf = -1;
     for (tesseract::TessBaseAPI* ocr : {eng, &rus}) {
         if (!ocr) continue;
         ocr->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
@@ -181,10 +180,7 @@ static std::wstring readNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI
         std::unique_ptr<char[]> out(ocr->GetUTF8Text());
         std::wstring name = nick::clean(out ? widen(out.get()) : L"");
         int conf = ocr->MeanTextConf();
-        if (!name.empty() && conf > bestConf) {
-            best = name;
-            bestConf = conf;
-        }
+        if (!name.empty() && (best.empty() || (ocr == &rus && conf >= 75))) best = name;
     }
     rus.SetPageSegMode(tesseract::PSM_SINGLE_BLOCK);
     return best;
@@ -203,7 +199,7 @@ static void checkDecoder(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* en
     if (!appeared || (sent && now - sent < 60000) || hook.empty()) return;
     sent = now;
     double k = width / double(decoder::TW);
-    std::wstring name = readNick(rus, eng, screen, x, y, k);
+    std::wstring name = readNick(rus, eng, screen, nick::area(x, y, k));
     RECT around = {std::max(0, x - int(470 * k)), std::max(0, y - int(60 * k)),
                    std::min(int(screen.right), x + int(50 * k)), std::min(int(screen.bottom), y + int(45 * k))};
     auto crop = grab(around);
@@ -211,6 +207,18 @@ static void checkDecoder(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* en
     if (!crop.empty()) image = discord::png(crop, around.right - around.left, around.bottom - around.top);
     std::wstring message = name.empty() ? L"декодер (ник не прочитан)" : L"декодер: " + name;
     discord::send(hook, narrow(message), image);
+}
+
+// Чья база: ник с нижней плашки в левом углу основного монитора.
+static std::wstring ownNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, double k) {
+    RECT screen = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    // до трёх снимков: фон под плашкой движется, и со второго раза текст может прочитаться
+    for (int attempt = 0; attempt < 3 && !g_stop; ++attempt) {
+        if (attempt) Sleep(400);
+        std::wstring name = readNick(rus, eng, screen, nick::own(screen.bottom, k));
+        if (!name.empty()) return name;
+    }
+    return L"";
 }
 
 static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring hook, bool watchDecoder) {
@@ -239,14 +247,17 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
         if (watchDecoder) checkDecoder(ocr, hasLatin ? &latin : nullptr, hook, decoderSeen, decoderSent);
         auto px = area ? grab(region) : std::vector<uint8_t>();
         // значок атаки на базу в выбранной области
-        if (!px.empty() && alarm::find(px.data(), region.right - region.left, region.bottom - region.top)) {
+        int icon = 0;
+        if (!px.empty() && alarm::find(px.data(), region.right - region.left, region.bottom - region.top, icon)) {
             ULONGLONG now = GetTickCount64();
             bool appeared = !alarmSeen || now - alarmSeen > 30000;  // как у фраз: пропадал на 30 секунд
             alarmSeen = now;
             if (appeared && (!alarmSent || now - alarmSent >= 60000) && !hook.empty()) {
                 alarmSent = now;
                 auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
-                discord::send(hook, narrow(L"базу атакуют!"), image);
+                std::wstring name = ownNick(ocr, hasLatin ? &latin : nullptr, icon / double(alarm::TW));
+                std::wstring message = name.empty() ? L"базу атакуют! (ник не прочитан)" : L"базу атакуют: " + name;
+                discord::send(hook, narrow(message), image);
             }
         }
         if (!px.empty() && !phrases.empty()) {

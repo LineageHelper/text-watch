@@ -24,6 +24,12 @@ inline core::Gray prepare(const uint8_t* bgra, int w, int h) {
     return core::pad(out);
 }
 
+// Своя плашка стоит в левом нижнем углу экрана. Берём только диапазон её ника (чужие плашки выше
+// в него не попадают), цвет и длина полоски значения не имеют. k = ширина значка атаки / 34.
+inline Box own(int screenH, double k) {
+    return {int(54 * k), screenH - int(118 * k), int(220 * k), int(50 * k)};
+}
+
 // Из прочитанного берём самое длинное «слово»: корона и значки дают короткий мусор.
 inline std::wstring clean(const std::wstring& text) {
     std::wstring best, cur;

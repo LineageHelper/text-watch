@@ -65,7 +65,8 @@ inline bool matches(const uint8_t* bgra, int w, int x0, int y0, int bw, int bh) 
     return same >= total * 0.88 && darkHit >= darkAll * 0.80;
 }
 
-inline bool find(const uint8_t* bgra, int w, int h) {
+// width — ширина найденного значка (по ней считается масштаб интерфейса)
+inline bool find(const uint8_t* bgra, int w, int h, int& width) {
     std::vector<uint8_t> mask(size_t(w) * h);
     for (size_t n = 0; n < mask.size(); ++n) mask[n] = decoder::red(bgra + n * 4);
     std::vector<int> stack;
@@ -93,7 +94,10 @@ inline bool find(const uint8_t* bgra, int w, int h) {
         if (bw < 20 || bw > 140) continue;
         double aspect = double(bw) / bh, fill = double(size) / (bw * bh);
         if (aspect < 0.9 || aspect > 1.25 || fill < 0.4 || fill > 0.8) continue;
-        if (matches(bgra, w, x0, y0, bw, bh)) return true;
+        if (matches(bgra, w, x0, y0, bw, bh)) {
+            width = bw;
+            return true;
+        }
     }
     return false;
 }
