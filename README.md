@@ -1,5 +1,3 @@
-# Text Watch
-
 Следит за выбранной областью экрана и сообщает, когда там появляется нужный текст.
 
 ## [⬇ Скачать scanner.exe](https://github.com/LineageHelper/text-watch/releases/latest/download/scanner.exe)
