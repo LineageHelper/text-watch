@@ -20,7 +20,7 @@
 #include "update.hpp"
 
 enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT };
-enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL, WM_SENT, WM_TRAY, WM_SHOWME, WM_UPDATED };
+enum { WM_SEEN = WM_APP + 1, WM_FAIL, WM_SENT, WM_TRAY, WM_SHOWME, WM_UPDATED };
 enum { TIMER_UPDATE = 1 };
 static const UINT UPDATE_EVERY = 60 * 60 * 1000;  // проверка обновлений раз в час
 
@@ -165,7 +165,8 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
         return;
     }
     ocr.SetPageSegMode(tesseract::PSM_SINGLE_BLOCK);
-    std::map<std::wstring, ULONGLONG> seen;
+    std::map<std::wstring, ULONGLONG> seen;  // когда фраза последний раз была на экране
+    std::map<std::wstring, ULONGLONG> sent;  // когда её последний раз отправляли
     while (!g_stop) {
         auto px = grab(region);
         if (!px.empty()) {
@@ -180,28 +181,28 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
             for (auto& t : texts)
                 if (t.size() > longest.size()) longest = t;
             post(WM_SEEN, L"Вижу: " + longest);
-            std::wstring found;
             std::string report;
-            bool fresh = false;
             for (auto& phrase : phrases)
                 for (auto& t : texts)
                     if (core::contains(t, phrase)) {
                         ULONGLONG now = GetTickCount64();
-                        // повторно сработает, только если фраза пропадала на 30 секунд
-                        if (!seen.count(phrase) || now - seen[phrase] > 30000) fresh = true;
+                        // новое появление: фраза пропадала с экрана на 30 секунд
+                        bool appeared = !seen.count(phrase) || now - seen[phrase] > 30000;
                         seen[phrase] = now;
-                        found = t;
-                        report += narrow(core::normalize(phrase)) + "\n";
+                        // одну и ту же фразу отправляем не чаще раза в минуту
+                        if (appeared && (!sent.count(phrase) || now - sent[phrase] >= 60000)) {
+                            sent[phrase] = now;
+                            report += narrow(core::normalize(phrase)) + "\n";
+                        }
                         break;
                     }
-            if (fresh) {
-                post(WM_FOUND, found);
+            if (!report.empty()) {
                 if (!hook.empty()) {
                     auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
                     bool ok = discord::send(hook, report, image);
                     post(WM_SENT, ok ? L"Отправлено в Discord" : L"Не удалось отправить в Discord");
-                    for (int i = 0; i < 30 && !g_stop; ++i) Sleep(100);  // чтобы статус успели прочитать
                 }
+                for (int i = 0; i < 30 && !g_stop; ++i) Sleep(100);  // чтобы статус успели прочитать
             }
         }
         for (int i = 0; i < 10 && !g_stop; ++i) Sleep(100);
@@ -437,7 +438,7 @@ static void paintMain(HWND h) {
 
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     std::unique_ptr<std::wstring> text;
-    if (m == WM_SEEN || m == WM_FOUND || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
+    if (m == WM_SEEN || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
     if (g_taskbarCreated && m == g_taskbarCreated) tray(NIM_ADD);  // проводник перезапустился
     switch (m) {
     case WM_TIMER:
@@ -530,10 +531,6 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SEEN:
     case WM_SENT:
         if (g_worker.joinable()) SetWindowTextW(g_status, text->c_str());
-        return 0;
-    case WM_FOUND:
-        MessageBeep(MB_ICONEXCLAMATION);
-        MessageBoxW(nullptr, text->c_str(), L"Текст найден!", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
         return 0;
     case WM_FAIL:
         stopScan();
