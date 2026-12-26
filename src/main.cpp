@@ -16,6 +16,7 @@
 
 #include "core.hpp"
 #include "decoder.hpp"
+#include "alarm.hpp"
 #include "nick.hpp"
 #include "discord.hpp"
 #include "hook.hpp"
@@ -232,11 +233,23 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
     std::map<std::wstring, ULONGLONG> seen;  // когда фраза последний раз была на экране
     std::map<std::wstring, ULONGLONG> sent;  // когда её последний раз отправляли
     ULONGLONG decoderSeen = 0, decoderSent = 0;
-    bool text = !IsRectEmpty(&region) && !phrases.empty();
+    ULONGLONG alarmSeen = 0, alarmSent = 0;
+    bool area = !IsRectEmpty(&region);
     while (!g_stop) {
         if (watchDecoder) checkDecoder(ocr, hasLatin ? &latin : nullptr, hook, decoderSeen, decoderSent);
-        auto px = text ? grab(region) : std::vector<uint8_t>();
-        if (!px.empty()) {
+        auto px = area ? grab(region) : std::vector<uint8_t>();
+        // значок атаки на базу в выбранной области
+        if (!px.empty() && alarm::find(px.data(), region.right - region.left, region.bottom - region.top)) {
+            ULONGLONG now = GetTickCount64();
+            bool appeared = !alarmSeen || now - alarmSeen > 30000;  // как у фраз: пропадал на 30 секунд
+            alarmSeen = now;
+            if (appeared && (!alarmSent || now - alarmSent >= 60000) && !hook.empty()) {
+                alarmSent = now;
+                auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
+                discord::send(hook, narrow(L"базу атакуют!"), image);
+            }
+        }
+        if (!px.empty() && !phrases.empty()) {
             std::vector<std::wstring> texts;
             for (auto& img : core::prepare(px.data(), region.right - region.left, region.bottom - region.top)) {
                 ocr.SetImage(img.px.data(), img.w, img.h, 1, img.w);
@@ -285,8 +298,8 @@ static void startScan() {
     std::wstringstream ss(editText(g_edit));
     for (std::wstring line; std::getline(ss, line);)
         if (!core::normalize(line).empty()) phrases.push_back(line);
-    if (!g_decoder && (IsRectEmpty(&g_region) || phrases.empty())) {
-        error(L"Выберите область и введите хотя бы одну фразу");
+    if (!g_decoder && IsRectEmpty(&g_region)) {
+        error(L"Выберите область");
         return;
     }
     save();
