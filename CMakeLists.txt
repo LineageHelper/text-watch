@@ -19,4 +19,4 @@ target_compile_definitions(scanner PRIVATE UNICODE _UNICODE APP_VERSION="${APP_V
 if(MSVC)
   target_compile_options(scanner PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
-target_link_libraries(scanner PRIVATE Tesseract::libtesseract winhttp bcrypt gdiplus ole32 dwmapi advapi32 gdi32 user32 shell32)
+target_link_libraries(scanner PRIVATE Tesseract::libtesseract winhttp bcrypt gdiplus ole32 dwmapi uxtheme advapi32 gdi32 user32 shell32)
