@@ -13,10 +13,12 @@
 #include <thread>
 
 #include "core.hpp"
+#include "discord.hpp"
+#include "hook.hpp"
 #include "update.hpp"
 
 enum { ID_SELECT = 1, ID_START, ID_EDIT };
-enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL };
+enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL, WM_SENT };
 
 static HWND g_main, g_edit, g_start, g_status;
 static RECT g_region = {};
@@ -44,16 +46,16 @@ static std::string narrow(const std::wstring& w) {
     return s;
 }
 
-static std::wstring editText() {
-    std::wstring s(GetWindowTextLengthW(g_edit) + 1, 0);
-    s.resize(GetWindowTextW(g_edit, s.data(), int(s.size())));
+static std::wstring editText(HWND edit) {
+    std::wstring s(GetWindowTextLengthW(edit) + 1, 0);
+    s.resize(GetWindowTextW(edit, s.data(), int(s.size())));
     return s;
 }
 
 static void save() {
     std::ofstream(dataFile(L"region.txt").c_str())
         << g_region.left << ' ' << g_region.top << ' ' << g_region.right << ' ' << g_region.bottom;
-    std::ofstream(dataFile(L"phrases.txt").c_str(), std::ios::binary) << narrow(editText());
+    std::ofstream(dataFile(L"phrases.txt").c_str(), std::ios::binary) << narrow(editText(g_edit));
 }
 
 static void load() {
@@ -90,7 +92,7 @@ static void post(UINT msg, const std::wstring& s) {
     if (!PostMessageW(g_main, msg, 0, LPARAM(copy))) delete copy;
 }
 
-static void scan(RECT region, std::vector<std::wstring> phrases) {
+static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring hook) {
     // русская модель лежит внутри exe
     HRSRC res = FindResourceW(nullptr, L"RUS", RT_RCDATA);
     const char* model = res ? static_cast<const char*>(LockResource(LoadResource(nullptr, res))) : nullptr;
@@ -116,15 +118,29 @@ static void scan(RECT region, std::vector<std::wstring> phrases) {
             for (auto& t : texts)
                 if (t.size() > longest.size()) longest = t;
             post(WM_SEEN, L"Вижу: " + longest);
+            std::wstring found;
+            std::string report;
+            bool fresh = false;
             for (auto& phrase : phrases)
                 for (auto& t : texts)
                     if (core::contains(t, phrase)) {
                         ULONGLONG now = GetTickCount64();
                         // повторно сработает, только если фраза пропадала на 30 секунд
-                        if (!seen.count(phrase) || now - seen[phrase] > 30000) post(WM_FOUND, t);
+                        if (!seen.count(phrase) || now - seen[phrase] > 30000) fresh = true;
                         seen[phrase] = now;
+                        found = t;
+                        report += narrow(core::normalize(phrase)) + "\n";
                         break;
                     }
+            if (fresh) {
+                post(WM_FOUND, found);
+                if (!hook.empty()) {
+                    auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
+                    bool ok = discord::send(hook, report, image);
+                    post(WM_SENT, ok ? L"Отправлено в Discord" : L"Не удалось отправить в Discord");
+                    for (int i = 0; i < 30 && !g_stop; ++i) Sleep(100);  // чтобы статус успели прочитать
+                }
+            }
         }
         for (int i = 0; i < 10 && !g_stop; ++i) Sleep(100);
     }
@@ -138,7 +154,7 @@ static void stopScan() {
 
 static void startScan() {
     std::vector<std::wstring> phrases;
-    std::wstringstream ss(editText());
+    std::wstringstream ss(editText(g_edit));
     for (std::wstring line; std::getline(ss, line);)
         if (!core::normalize(line).empty()) phrases.push_back(line);
     if (IsRectEmpty(&g_region) || phrases.empty()) {
@@ -147,7 +163,7 @@ static void startScan() {
     }
     save();
     g_stop = false;
-    g_worker = std::thread(scan, g_region, phrases);
+    g_worker = std::thread(scan, g_region, phrases, hook::url.open());
     SetWindowTextW(g_start, L"Стоп");
     SetWindowTextW(g_status, L"Сканирую...");
 }
@@ -217,7 +233,7 @@ static void selectRegion() {
 
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     std::unique_ptr<std::wstring> text;
-    if (m == WM_SEEN || m == WM_FOUND || m == WM_FAIL) text.reset(reinterpret_cast<std::wstring*>(l));
+    if (m == WM_SEEN || m == WM_FOUND || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
     switch (m) {
     case WM_COMMAND:
         if (LOWORD(w) == ID_SELECT) selectRegion();
@@ -231,6 +247,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_SEEN:
+    case WM_SENT:
         if (g_worker.joinable()) SetWindowTextW(g_status, text->c_str());
         return 0;
     case WM_FOUND:
@@ -260,6 +277,9 @@ static HWND control(const wchar_t* cls, const wchar_t* text, DWORD style, int x,
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (update::run()) return 0;
     SetProcessDPIAware();
+    ULONG_PTR gdiplus = 0;
+    Gdiplus::GdiplusStartupInput gdiplusInput;
+    Gdiplus::GdiplusStartup(&gdiplus, &gdiplusInput, nullptr);
 
     WNDCLASSW wc = {};
     wc.hInstance = inst;
