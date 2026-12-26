@@ -1,0 +1,36 @@
+name: release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\vcpkg\archives
+          key: vcpkg-${{ hashFiles('vcpkg.json') }}
+      - name: Russian model
+        run: curl.exe -fsSL -o rus.traineddata https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata
+      - name: Build
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static "-DAPP_VERSION=$ver" "-DAPP_REPO=${{ github.repository }}"
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item build/Release/scanner.exe .
+          $hash = (Get-FileHash scanner.exe -Algorithm SHA256).Hash.ToLower()
+          "$ver $hash" | Out-File -Encoding ascii version.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release view ${{ github.ref_name }} 2>$null
+          if ($LASTEXITCODE) { gh release create ${{ github.ref_name }} --generate-notes }
+          gh release upload ${{ github.ref_name }} scanner.exe version.txt --clobber
