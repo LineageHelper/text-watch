@@ -20,7 +20,9 @@
 #include "update.hpp"
 
 enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT };
-enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL, WM_SENT, WM_TRAY, WM_SHOWME };
+enum { WM_SEEN = WM_APP + 1, WM_FOUND, WM_FAIL, WM_SENT, WM_TRAY, WM_SHOWME, WM_UPDATED };
+enum { TIMER_UPDATE = 1 };
+static const UINT UPDATE_EVERY = 60 * 60 * 1000;  // проверка обновлений раз в час
 
 static HWND g_main, g_edit, g_start, g_status;
 static RECT g_region = {};
@@ -39,6 +41,9 @@ static HBRUSH g_bgBrush, g_panelBrush;
 static bool g_autorun = false;
 static HICON g_icon, g_smallIcon;
 static UINT g_taskbarCreated;
+static std::thread g_updater;
+static std::atomic<bool> g_checking{false};
+static std::wstring g_restart;  // чем перезапуститься после обновления
 
 // значок в трее
 static void tray(DWORD action) {
@@ -329,6 +334,30 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_SEEN || m == WM_FOUND || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
     if (g_taskbarCreated && m == g_taskbarCreated) tray(NIM_ADD);  // проводник перезапустился
     switch (m) {
+    case WM_TIMER:
+        if (w == WM_UPDATED) {
+            KillTimer(h, w);
+            PostMessageW(h, WM_UPDATED, 0, 0);
+        }
+        if (w == TIMER_UPDATE && !g_checking) {
+            if (g_updater.joinable()) g_updater.join();
+            g_checking = true;
+            g_updater = std::thread([] {
+                if (update::apply()) PostMessageW(g_main, WM_UPDATED, 0, 0);
+                else g_checking = false;
+            });
+        }
+        return 0;
+    case WM_UPDATED:
+        if (FindWindowW(L"ScanOverlay", nullptr)) {  // пользователь выделяет область, подождём
+            SetTimer(h, WM_UPDATED, 10000, nullptr);
+            return 0;
+        }
+        g_restart = L"\"" + update::exePath() + L"\"";
+        if (!IsWindowVisible(h)) g_restart += L" --tray";
+        if (g_worker.joinable()) g_restart += L" --scan";
+        DestroyWindow(h);
+        return 0;
     case WM_SHOWME:
         showMain();
         return 0;
@@ -422,8 +451,8 @@ static HFONT makeFont(int size, int weight) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
-    if (update::run()) return 0;
-    CreateMutexW(nullptr, FALSE, L"TextWatchSingle");
+    if (update::apply() && update::restart(GetCommandLineW())) return 0;
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"TextWatchSingle");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {  // уже запущена: показываем её окно
         if (HWND other = FindWindowW(L"ScanMain", nullptr)) {
             AllowSetForegroundWindow(ASFW_ANY);
@@ -485,6 +514,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     load();
     tray(NIM_ADD);
     if (!wcsstr(args, L"--tray")) ShowWindow(g_main, show);  // автозапуск открывается сразу в трей
+    if (wcsstr(args, L"--scan")) startScan();                // продолжаем после обновления
+    SetTimer(g_main, TIMER_UPDATE, UPDATE_EVERY, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -495,5 +526,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (g_updater.joinable()) g_updater.join();
+    CloseHandle(mutex);  // иначе новая копия решит, что программа уже запущена
+    if (!g_restart.empty()) update::restart(g_restart);
     return 0;
 }

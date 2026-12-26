@@ -68,8 +68,19 @@ inline bool newer(const std::string& remote, const std::string& local) {
     return false;
 }
 
-// true — запущена новая версия, текущую нужно закрыть.
-inline bool run() {
+// Запуск обновлённого exe; cmd — командная строка целиком.
+inline bool restart(std::wstring cmd) {
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exePath().c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// Скачивает новую версию и подменяет exe. true — нужно перезапуститься.
+inline bool apply() {
     std::wstring self = exePath(), old = self + L".old";
     DeleteFileW(old.c_str());  // остаток прошлого обновления
     std::string repo = APP_REPO;
@@ -101,13 +112,6 @@ inline bool run() {
         MoveFileW(old.c_str(), self.c_str());
         return false;
     }
-    STARTUPINFOW si = {sizeof(si)};
-    PROCESS_INFORMATION pi = {};
-    std::wstring cmd = GetCommandLineW();  // сохраняем параметры запуска
-    if (!CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
-        return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
     return true;
 }
 
