@@ -15,16 +15,19 @@
 #include <thread>
 
 #include "core.hpp"
+#include "decoder.hpp"
+#include "alarm.hpp"
+#include "nick.hpp"
 #include "discord.hpp"
 #include "hook.hpp"
 #include "update.hpp"
 
 enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT };
-enum { WM_SEEN = WM_APP + 1, WM_FAIL, WM_SENT, WM_TRAY, WM_SHOWME, WM_UPDATED };
+enum { WM_FAIL = WM_APP + 1, WM_TRAY, WM_SHOWME, WM_UPDATED };
 enum { TIMER_UPDATE = 1 };
 static const UINT UPDATE_EVERY = 60 * 60 * 1000;  // проверка обновлений раз в час
 
-static HWND g_main, g_edit, g_start, g_status;
+static HWND g_main, g_edit, g_start;
 static RECT g_region = {};
 static std::thread g_worker;
 static std::atomic<bool> g_stop{false};
@@ -154,6 +157,43 @@ static void post(UINT msg, const std::wstring& s) {
     if (!PostMessageW(g_main, msg, 0, LPARAM(copy))) delete copy;
 }
 
+// Ник читаем двумя моделями. Кириллицу берём, только если русская модель уверена: латинские ники
+// она тоже «читает», но кириллицей и неуверенно.
+static std::wstring readNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, const RECT& screen,
+                             const nick::Box& box) {
+    RECT r = {std::max(0, box.x), std::max(0, box.y), std::min(int(screen.right), box.x + box.w),
+              std::min(int(screen.bottom), box.y + box.h)};
+    if (r.right - r.left < 20 || r.bottom - r.top < 8) return L"";
+    auto px = grab(r);
+    if (px.empty()) return L"";
+    auto img = nick::prepare(px.data(), r.right - r.left, r.bottom - r.top);
+    std::wstring best;
+    for (tesseract::TessBaseAPI* ocr : {eng, &rus}) {
+        if (!ocr) continue;
+        ocr->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+        ocr->SetImage(img.px.data(), img.w, img.h, 1, img.w);
+        ocr->SetSourceResolution(300);
+        std::unique_ptr<char[]> out(ocr->GetUTF8Text());
+        std::wstring name = nick::clean(out ? widen(out.get()) : L"");
+        int conf = ocr->MeanTextConf();
+        if (!name.empty() && (best.empty() || (ocr == &rus && conf >= 75))) best = name;
+    }
+    rus.SetPageSegMode(tesseract::PSM_SINGLE_BLOCK);
+    return best;
+}
+
+// Чья база: ник с нижней плашки в левом углу основного монитора.
+static std::wstring ownNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, double k) {
+    RECT screen = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    // до трёх снимков: фон под плашкой движется, и со второго раза текст может прочитаться
+    for (int attempt = 0; attempt < 3 && !g_stop; ++attempt) {
+        if (attempt) Sleep(400);
+        std::wstring name = readNick(rus, eng, screen, nick::own(screen.bottom, k));
+        if (!name.empty()) return name;
+    }
+    return L"";
+}
+
 static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring hook) {
     // русская модель лежит внутри exe
     HRSRC res = FindResourceW(nullptr, L"RUS", RT_RCDATA);
@@ -165,11 +205,33 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
         return;
     }
     ocr.SetPageSegMode(tesseract::PSM_SINGLE_BLOCK);
+    // английская модель нужна для ников латиницей
+    tesseract::TessBaseAPI latin;
+    HRSRC engRes = FindResourceW(nullptr, L"ENG", RT_RCDATA);
+    bool hasLatin = engRes && latin.Init(static_cast<const char*>(LockResource(LoadResource(nullptr, engRes))),
+                                         int(SizeofResource(nullptr, engRes)), "eng", tesseract::OEM_LSTM_ONLY,
+                                         nullptr, 0, nullptr, nullptr, false, nullptr) == 0;
     std::map<std::wstring, ULONGLONG> seen;  // когда фраза последний раз была на экране
     std::map<std::wstring, ULONGLONG> sent;  // когда её последний раз отправляли
+    ULONGLONG alarmSeen = 0, alarmSent = 0;
+    bool area = !IsRectEmpty(&region);
     while (!g_stop) {
-        auto px = grab(region);
-        if (!px.empty()) {
+        auto px = area ? grab(region) : std::vector<uint8_t>();
+        // значок атаки на базу в выбранной области
+        int icon = 0;
+        if (!px.empty() && alarm::find(px.data(), region.right - region.left, region.bottom - region.top, icon)) {
+            ULONGLONG now = GetTickCount64();
+            bool appeared = !alarmSeen || now - alarmSeen > 30000;  // как у фраз: пропадал на 30 секунд
+            alarmSeen = now;
+            if (appeared && (!alarmSent || now - alarmSent >= 60000) && !hook.empty()) {
+                alarmSent = now;
+                auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
+                std::wstring name = ownNick(ocr, hasLatin ? &latin : nullptr, icon / double(alarm::TW));
+                std::wstring message = name.empty() ? L"базу атакуют! (ник не прочитан)" : L"базу атакуют: " + name;
+                discord::send(hook, narrow(message), image);
+            }
+        }
+        if (!px.empty() && !phrases.empty()) {
             std::vector<std::wstring> texts;
             for (auto& img : core::prepare(px.data(), region.right - region.left, region.bottom - region.top)) {
                 ocr.SetImage(img.px.data(), img.w, img.h, 1, img.w);
@@ -177,10 +239,6 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
                 std::unique_ptr<char[]> out(ocr.GetUTF8Text());
                 texts.push_back(out ? widen(out.get()) : L"");
             }
-            std::wstring longest;
-            for (auto& t : texts)
-                if (t.size() > longest.size()) longest = t;
-            post(WM_SEEN, L"Вижу: " + longest);
             std::string report;
             for (auto& phrase : phrases)
                 for (auto& t : texts)
@@ -196,17 +254,18 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
                         }
                         break;
                     }
-            if (!report.empty()) {
-                if (!hook.empty()) {
-                    auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
-                    bool ok = discord::send(hook, report, image);
-                    post(WM_SENT, ok ? L"Отправлено в Discord" : L"Не удалось отправить в Discord");
-                }
-                for (int i = 0; i < 30 && !g_stop; ++i) Sleep(100);  // чтобы статус успели прочитать
+            if (!report.empty() && !hook.empty()) {
+                auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
+                discord::send(hook, report, image);
             }
         }
         for (int i = 0; i < 10 && !g_stop; ++i) Sleep(100);
     }
+}
+
+// окно с ошибкой: только когда что-то не получилось
+static void error(const wchar_t* text) {
+    MessageBoxW(g_main, text, L"RR Raid Ping", MB_OK | MB_ICONWARNING);
 }
 
 static void stopScan() {
@@ -221,8 +280,8 @@ static void startScan() {
     std::wstringstream ss(editText(g_edit));
     for (std::wstring line; std::getline(ss, line);)
         if (!core::normalize(line).empty()) phrases.push_back(line);
-    if (IsRectEmpty(&g_region) || phrases.empty()) {
-        SetWindowTextW(g_status, L"Выберите область и введите хотя бы одну фразу");
+    if (IsRectEmpty(&g_region)) {
+        error(L"Выберите область");
         return;
     }
     save();
@@ -230,7 +289,6 @@ static void startScan() {
     g_worker = std::thread(scan, g_region, phrases, hook::url.open());
     SetWindowTextW(g_start, L"Стоп");
     InvalidateRect(g_main, nullptr, FALSE);
-    SetWindowTextW(g_status, L"Сканирую...");
 }
 
 static RECT dragRect() {
@@ -262,7 +320,6 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&r), 2);
                 g_region = r;
                 save();
-                SetWindowTextW(g_status, L"Область выбрана");
             }
             DestroyWindow(h);
         }
@@ -341,13 +398,14 @@ static void drawButton(const DRAWITEMSTRUCT* d) {
     bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
 
     if (d->CtlID == ID_AUTORUN) {
+        bool on = g_autorun;
         FillRect(dc, &all, g_panelBrush);
         if (hover || focus) box(dc, all, S(10), RGB(36, 40, 59), RGB(36, 40, 59), ACCENT, 150);
         label(dc, text, {S(14), 0, w - S(70), h}, g_font, TEXT, DT_LEFT);
         RECT track = {w - S(58), h / 2 - S(12), w - S(12), h / 2 + S(12)};
-        COLORREF fill = g_autorun ? ACCENT : LINE;
+        COLORREF fill = on ? ACCENT : LINE;
         box(dc, track, S(11), fill, fill, hover ? TEXT : fill, hover ? 120 : 255);
-        int x = g_autorun ? track.right - S(21) : track.left + S(3);
+        int x = on ? track.right - S(21) : track.left + S(3);
         box(dc, {x, track.top + S(3), x + S(18), track.top + S(21)}, S(8), TEXT, TEXT, TEXT);
     } else {
         FillRect(dc, &all, g_bgBrush);
@@ -400,7 +458,7 @@ static LRESULT CALLBACK hoverProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return CallWindowProcW(g_buttonProc, h, m, w, l);
 }
 
-// фон окна: шапка и карточки
+// фон окна: статус и карточки
 static void paintMain(HWND h) {
     PAINTSTRUCT ps;
     HDC screen = BeginPaint(h, &ps);
@@ -411,24 +469,17 @@ static void paintMain(HWND h) {
     HGDIOBJ old = SelectObject(dc, bmp);
     FillRect(dc, &all, g_bgBrush);
 
-    DrawIconEx(dc, S(18), S(16), g_icon, S(44), S(44), 0, nullptr, DI_NORMAL);
-    label(dc, L"RR Raid Ping", rc(74, 14, 220, 28), g_title, TEXT, DT_LEFT);
-    std::wstring version = L"версия " + widen(APP_VERSION);
-    label(dc, version.c_str(), rc(75, 42, 200, 18), g_small, MUTED, DT_LEFT);
     bool on = g_worker.joinable();
     COLORREF state = on ? RGB(52, 199, 123) : MUTED;
-    box(dc, rc(306, 24, 118, 28), S(13), PANEL, PANEL, state, 140);
-    box(dc, rc(318, 34, 9, 9), S(4), state, state, state);
-    label(dc, on ? L"Работает" : L"Остановлено", rc(332, 24, 90, 28), g_small, state, DT_LEFT);
+    box(dc, rc(306, 10, 118, 28), S(13), PANEL, PANEL, state, 140);
+    box(dc, rc(318, 20, 9, 9), S(4), state, state, state);
+    label(dc, on ? L"Работает" : L"Остановлено", rc(332, 10, 90, 28), g_small, state, DT_LEFT);
 
-    box(dc, rc(16, 76, 408, 142), S(14), PANEL, PANEL, LINE);
-    label(dc, L"ФРАЗЫ ДЛЯ ПОИСКА  ·  каждая с новой строки", rc(30, 84, 380, 22), g_small, MUTED, DT_LEFT);
-    box(dc, rc(28, 110, 384, 96), S(9), FIELD, FIELD, GetFocus() == g_edit ? ACCENT : LINE);
+    box(dc, rc(16, 48, 408, 142), S(14), PANEL, PANEL, LINE);
+    label(dc, L"ФРАЗЫ ДЛЯ ПОИСКА  ·  каждая с новой строки", rc(30, 56, 380, 22), g_small, MUTED, DT_LEFT);
+    box(dc, rc(28, 82, 384, 96), S(9), FIELD, FIELD, GetFocus() == g_edit ? ACCENT : LINE);
 
-    box(dc, rc(16, 288, 408, 90), S(14), PANEL, PANEL, LINE);
-    label(dc, L"СОСТОЯНИЕ", rc(30, 294, 200, 20), g_small, MUTED, DT_LEFT);
-
-    box(dc, rc(16, 390, 408, 56), S(14), PANEL, PANEL, LINE);
+    box(dc, rc(16, 260, 408, 56), S(14), PANEL, PANEL, LINE);
     BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -438,7 +489,7 @@ static void paintMain(HWND h) {
 
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     std::unique_ptr<std::wstring> text;
-    if (m == WM_SEEN || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
+    if (m == WM_FAIL) text.reset(reinterpret_cast<std::wstring*>(l));
     if (g_taskbarCreated && m == g_taskbarCreated) tray(NIM_ADD);  // проводник перезапустился
     switch (m) {
     case WM_TIMER:
@@ -474,6 +525,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, ID_OPEN, L"Открыть");
             AppendMenuW(menu, MF_STRING, ID_START, g_worker.joinable() ? L"Стоп" : L"Старт");
+            AppendMenuW(menu, MF_STRING | (g_autorun ? MF_CHECKED : 0), ID_AUTORUN, L"Запускать вместе с Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, ID_EXIT, L"Выход");
             POINT p;
@@ -515,26 +567,21 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == ID_EXIT) DestroyWindow(h);
         if (LOWORD(w) == ID_AUTORUN) {
             if (setAutorun(!g_autorun)) g_autorun = !g_autorun;
-            else SetWindowTextW(g_status, L"Не удалось изменить автозапуск");
-            InvalidateRect(HWND(l), nullptr, TRUE);
+            else error(L"Не удалось изменить автозапуск");
+            InvalidateRect(GetDlgItem(h, ID_AUTORUN), nullptr, TRUE);  // команда могла прийти из трея
         }
         if (LOWORD(w) == ID_SELECT) selectRegion();
         if (LOWORD(w) == ID_START) {
             if (g_worker.joinable()) {
                 stopScan();
-                SetWindowTextW(g_status, L"Остановлено");
             } else {
                 startScan();
             }
         }
         return 0;
-    case WM_SEEN:
-    case WM_SENT:
-        if (g_worker.joinable()) SetWindowTextW(g_status, text->c_str());
-        return 0;
     case WM_FAIL:
         stopScan();
-        SetWindowTextW(g_status, text->c_str());
+        error(text->c_str());
         return 0;
     case WM_DESTROY:
         tray(NIM_DELETE);
@@ -604,19 +651,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     wc.hbrBackground = HBRUSH(GetStockObject(BLACK_BRUSH));
     RegisterClassW(&wc);
 
-    std::wstring title = L"RR Raid Ping";
+    std::wstring title = L"RR Raid Ping  ·  версия " + widen(APP_VERSION);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT size = {0, 0, S(440), S(462)};
+    RECT size = {0, 0, S(440), S(332)};
     AdjustWindowRect(&size, style, FALSE);
     g_main = CreateWindowExW(WS_EX_TOPMOST, L"ScanMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_main, 20 /* тёмный заголовок */, &dark, sizeof(dark));
-    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 36, 116, 368, 84, ID_EDIT);
-    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 228, 202, 48, ID_SELECT);
-    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 228, 202, 48, ID_START);
-    g_status = control(L"STATIC", L"Выберите область и нажмите «Старт»", 0, 30, 318, 380, 52, 0);
-    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 396, 396, 44, ID_AUTORUN);
+    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 36, 88, 368, 84, ID_EDIT);
+    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 200, 202, 48, ID_SELECT);
+    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 200, 202, 48, ID_START);
+    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 266, 396, 44, ID_AUTORUN);
     // перенос автозапуска, включённого под прежним названием
     if (RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch") == ERROR_SUCCESS) setAutorun(true);
     g_autorun = autorunEnabled();
