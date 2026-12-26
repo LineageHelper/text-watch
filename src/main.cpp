@@ -32,12 +32,13 @@ static POINT g_from, g_to;
 static bool g_drag = false;
 
 // оформление
-static const COLORREF BG = RGB(22, 24, 34), PANEL = RGB(33, 36, 50), TEXT = RGB(232, 234, 240),
-                      MUTED = RGB(140, 146, 165), GREEN = RGB(46, 160, 90), RED = RGB(200, 65, 70),
-                      BUTTON = RGB(55, 60, 82);
+static const COLORREF BG = RGB(15, 17, 26), PANEL = RGB(26, 29, 43), FIELD = RGB(19, 21, 32),
+                      LINE = RGB(45, 49, 70), TEXT = RGB(236, 238, 246), MUTED = RGB(134, 141, 166),
+                      ACCENT = RGB(124, 108, 255);
+static HWND g_hover;
 static int g_dpi = 96;
-static HFONT g_font, g_bold, g_title;
-static HBRUSH g_bgBrush, g_panelBrush;
+static HFONT g_font, g_bold, g_title, g_small;
+static HBRUSH g_bgBrush, g_panelBrush, g_fieldBrush;
 static bool g_autorun = false;
 static HICON g_icon, g_smallIcon;
 static UINT g_taskbarCreated;
@@ -54,7 +55,7 @@ static void tray(DWORD action) {
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = WM_TRAY;
     n.hIcon = g_smallIcon;
-    lstrcpynW(n.szTip, L"Text Watch", 64);
+    lstrcpynW(n.szTip, L"RR Raid Ping", 64);
     Shell_NotifyIconW(action, &n);
 }
 
@@ -68,7 +69,7 @@ static int S(int v) { return MulDiv(v, g_dpi, 96); }
 static const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 static bool autorunEnabled() {
-    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) ==
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"RRRaidPing", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) ==
            ERROR_SUCCESS;
 }
 
@@ -78,52 +79,15 @@ static bool setAutorun(bool on) {
     LONG res;
     if (on) {
         std::wstring cmd = L"\"" + update::exePath() + L"\" --tray";
-        res = RegSetValueExW(key, L"TextWatch", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+        res = RegSetValueExW(key, L"RRRaidPing", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                              DWORD((cmd.size() + 1) * sizeof(wchar_t)));
     } else {
-        res = RegDeleteValueW(key, L"TextWatch");
+        res = RegDeleteValueW(key, L"RRRaidPing");
     }
     RegCloseKey(key);
     return res == ERROR_SUCCESS;
 }
 
-static void fillRound(HDC dc, const RECT& r, COLORREF color, int radius) {
-    HBRUSH brush = CreateSolidBrush(color);
-    HGDIOBJ oldBrush = SelectObject(dc, brush), oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(brush);
-}
-
-// кнопки и переключатель рисуются вручную
-static void drawButton(const DRAWITEMSTRUCT* d) {
-    FillRect(d->hDC, &d->rcItem, g_bgBrush);
-    wchar_t label[64];
-    GetWindowTextW(d->hwndItem, label, 64);
-    SetBkMode(d->hDC, TRANSPARENT);
-    SetTextColor(d->hDC, TEXT);
-    RECT r = d->rcItem;
-    bool pressed = (d->itemState & ODS_SELECTED) != 0;
-    if (d->CtlID == ID_AUTORUN) {
-        RECT track = {r.left, r.top + S(4), r.left + S(44), r.top + S(26)};
-        fillRound(d->hDC, track, g_autorun ? GREEN : BUTTON, S(22));
-        int x = track.left + (g_autorun ? S(25) : S(3));
-        RECT knob = {x, track.top + S(3), x + S(16), track.top + S(19)};
-        fillRound(d->hDC, knob, TEXT, S(16));
-        r.left += S(56);
-        SelectObject(d->hDC, g_font);
-        DrawTextW(d->hDC, label, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    } else {
-        COLORREF color = BUTTON;
-        if (d->CtlID == ID_START) color = wcscmp(label, L"Стоп") ? GREEN : RED;
-        if (pressed) color = RGB(GetRValue(color) * 4 / 5, GetGValue(color) * 4 / 5, GetBValue(color) * 4 / 5);
-        fillRound(d->hDC, r, color, S(10));
-        SelectObject(d->hDC, g_bold);
-        DrawTextW(d->hDC, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) DrawFocusRect(d->hDC, &d->rcItem);
-}
 
 static std::wstring dataFile(const wchar_t* name) {
     std::wstring p = update::exePath();
@@ -248,6 +212,7 @@ static void stopScan() {
     g_stop = true;
     if (g_worker.joinable()) g_worker.join();
     SetWindowTextW(g_start, L"Старт");
+    InvalidateRect(g_main, nullptr, FALSE);
 }
 
 static void startScan() {
@@ -263,6 +228,7 @@ static void startScan() {
     g_stop = false;
     g_worker = std::thread(scan, g_region, phrases, hook::url.open());
     SetWindowTextW(g_start, L"Стоп");
+    InvalidateRect(g_main, nullptr, FALSE);
     SetWindowTextW(g_status, L"Сканирую...");
 }
 
@@ -329,6 +295,146 @@ static void selectRegion() {
     SetForegroundWindow(o);
 }
 
+// скруглённый прямоугольник со сглаживанием, градиентом и рамкой
+static Gdiplus::Color gp(COLORREF c, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+static void box(HDC dc, RECT r, int radius, COLORREF top, COLORREF bottom, COLORREF border, BYTE borderAlpha = 255) {
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    float x = float(r.left), y = float(r.top), w = float(r.right - r.left - 1), h = float(r.bottom - r.top - 1);
+    float d = float(2 * radius);
+    Gdiplus::GraphicsPath path;
+    path.AddArc(x, y, d, d, 180, 90);
+    path.AddArc(x + w - d, y, d, d, 270, 90);
+    path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    path.AddArc(x, y + h - d, d, d, 90, 90);
+    path.CloseFigure();
+    Gdiplus::LinearGradientBrush brush(Gdiplus::PointF(x, y - 1), Gdiplus::PointF(x, y + h + 1), gp(top), gp(bottom));
+    g.FillPath(&brush, &path);
+    Gdiplus::Pen pen(gp(border, borderAlpha), float(S(1)));
+    g.DrawPath(&pen, &path);
+}
+
+static void label(HDC dc, const wchar_t* text, RECT r, HFONT font, COLORREF color, UINT format) {
+    SelectObject(dc, font);
+    SetTextColor(dc, color);
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, text, -1, &r, format | DT_SINGLELINE | DT_VCENTER);
+}
+
+static RECT rc(int x, int y, int w, int h) { return {S(x), S(y), S(x + w), S(y + h)}; }
+
+// кнопки и переключатель рисуются вручную (через буфер, чтобы не мигали)
+static void drawButton(const DRAWITEMSTRUCT* d) {
+    int w = d->rcItem.right, h = d->rcItem.bottom;
+    HDC dc = CreateCompatibleDC(d->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(d->hDC, w, h);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    RECT all = {0, 0, w, h};
+    wchar_t text[64];
+    GetWindowTextW(d->hwndItem, text, 64);
+    bool hover = g_hover == d->hwndItem;
+    bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
+
+    if (d->CtlID == ID_AUTORUN) {
+        FillRect(dc, &all, g_panelBrush);
+        if (hover || focus) box(dc, all, S(10), RGB(36, 40, 59), RGB(36, 40, 59), ACCENT, 150);
+        label(dc, text, {S(14), 0, w - S(70), h}, g_font, TEXT, DT_LEFT);
+        RECT track = {w - S(58), h / 2 - S(12), w - S(12), h / 2 + S(12)};
+        COLORREF fill = g_autorun ? ACCENT : LINE;
+        box(dc, track, S(11), fill, fill, hover ? TEXT : fill, hover ? 120 : 255);
+        int x = g_autorun ? track.right - S(21) : track.left + S(3);
+        box(dc, {x, track.top + S(3), x + S(18), track.top + S(21)}, S(8), TEXT, TEXT, TEXT);
+    } else {
+        FillRect(dc, &all, g_bgBrush);
+        COLORREF top = RGB(40, 44, 66), bottom = RGB(33, 36, 55), border = LINE;
+        if (d->CtlID == ID_START) {
+            bool stop = wcscmp(text, L"Стоп") == 0;
+            top = stop ? RGB(232, 86, 106) : RGB(52, 199, 123);
+            bottom = stop ? RGB(190, 52, 86) : RGB(32, 150, 100);
+            border = top;
+        }
+        if (hover) {  // подсветка под курсором
+            auto lighter = [](COLORREF c) {
+                return RGB(std::min(255, GetRValue(c) + 24), std::min(255, GetGValue(c) + 24),
+                           std::min(255, GetBValue(c) + 24));
+            };
+            top = lighter(top);
+            bottom = lighter(bottom);
+            border = d->CtlID == ID_START ? TEXT : ACCENT;
+        }
+        if (pressed) std::swap(top, bottom);
+        RECT r = {S(2), S(2), w - S(2), h - S(2)};
+        if (hover || focus) box(dc, all, S(14), BG, BG, border, 110);  // свечение
+        box(dc, r, S(11), top, bottom, border);
+        label(dc, text, r, g_bold, TEXT, DT_CENTER);
+    }
+    BitBlt(d->hDC, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+// следим за курсором над кнопками
+static WNDPROC g_buttonProc;
+static LRESULT CALLBACK hoverProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_MOUSEMOVE && g_hover != h) {
+        g_hover = h;
+        TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+        InvalidateRect(h, nullptr, FALSE);
+    }
+    if (m == WM_MOUSELEAVE && g_hover == h) {
+        g_hover = nullptr;
+        InvalidateRect(h, nullptr, FALSE);
+    }
+    if (m == WM_SETCURSOR) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
+    }
+    if (m == WM_LBUTTONDBLCLK) m = WM_LBUTTONDOWN;
+    return CallWindowProcW(g_buttonProc, h, m, w, l);
+}
+
+// фон окна: шапка и карточки
+static void paintMain(HWND h) {
+    PAINTSTRUCT ps;
+    HDC screen = BeginPaint(h, &ps);
+    RECT all;
+    GetClientRect(h, &all);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, all.right, all.bottom);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    FillRect(dc, &all, g_bgBrush);
+
+    DrawIconEx(dc, S(18), S(16), g_icon, S(44), S(44), 0, nullptr, DI_NORMAL);
+    label(dc, L"RR Raid Ping", rc(74, 14, 220, 28), g_title, TEXT, DT_LEFT);
+    std::wstring version = L"версия " + widen(APP_VERSION);
+    label(dc, version.c_str(), rc(75, 42, 200, 18), g_small, MUTED, DT_LEFT);
+    bool on = g_worker.joinable();
+    COLORREF state = on ? RGB(52, 199, 123) : MUTED;
+    box(dc, rc(306, 24, 118, 28), S(13), PANEL, PANEL, state, 140);
+    box(dc, rc(318, 34, 9, 9), S(4), state, state, state);
+    label(dc, on ? L"Работает" : L"Остановлено", rc(332, 24, 90, 28), g_small, state, DT_LEFT);
+
+    box(dc, rc(16, 76, 408, 142), S(14), PANEL, PANEL, LINE);
+    label(dc, L"ФРАЗЫ ДЛЯ ПОИСКА  ·  каждая с новой строки", rc(30, 84, 380, 22), g_small, MUTED, DT_LEFT);
+    box(dc, rc(28, 110, 384, 96), S(9), FIELD, FIELD, GetFocus() == g_edit ? ACCENT : LINE);
+
+    box(dc, rc(16, 288, 408, 90), S(14), PANEL, PANEL, LINE);
+    label(dc, L"СОСТОЯНИЕ", rc(30, 294, 200, 20), g_small, MUTED, DT_LEFT);
+
+    box(dc, rc(16, 390, 408, 56), S(14), PANEL, PANEL, LINE);
+    BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(h, &ps);
+}
+
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     std::unique_ptr<std::wstring> text;
     if (m == WM_SEEN || m == WM_FOUND || m == WM_FAIL || m == WM_SENT) text.reset(reinterpret_cast<std::wstring*>(l));
@@ -389,15 +495,21 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DRAWITEM:
         drawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(l));
         return TRUE;
+    case WM_PAINT:
+        paintMain(h);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_CTLCOLOREDIT:
+        SetTextColor(HDC(w), TEXT);
+        SetBkColor(HDC(w), FIELD);
+        return LRESULT(g_fieldBrush);
+    case WM_CTLCOLORSTATIC:
         SetTextColor(HDC(w), TEXT);
         SetBkColor(HDC(w), PANEL);
         return LRESULT(g_panelBrush);
-    case WM_CTLCOLORSTATIC:
-        SetTextColor(HDC(w), GetDlgCtrlID(HWND(l)) == 100 ? TEXT : MUTED);
-        SetBkColor(HDC(w), BG);
-        return LRESULT(g_bgBrush);
     case WM_COMMAND:
+        if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(h, nullptr, FALSE);
         if (LOWORD(w) == ID_OPEN) showMain();
         if (LOWORD(w) == ID_EXIT) DestroyWindow(h);
         if (LOWORD(w) == ID_AUTORUN) {
@@ -442,6 +554,8 @@ static HWND control(const wchar_t* cls, const wchar_t* text, DWORD style, int x,
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_main,
                              HMENU(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
     SendMessageW(c, WM_SETFONT, WPARAM(font ? font : g_font), TRUE);
+    if (style & BS_OWNERDRAW && wcscmp(cls, L"BUTTON") == 0)
+        g_buttonProc = WNDPROC(SetWindowLongPtrW(c, GWLP_WNDPROC, LONG_PTR(hoverProc)));
     return c;
 }
 
@@ -467,8 +581,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     g_font = makeFont(14, FW_NORMAL);
     g_bold = makeFont(14, FW_SEMIBOLD);
     g_title = makeFont(22, FW_BOLD);
+    g_small = makeFont(12, FW_SEMIBOLD);
     g_bgBrush = CreateSolidBrush(BG);
     g_panelBrush = CreateSolidBrush(PANEL);
+    g_fieldBrush = CreateSolidBrush(FIELD);
     ULONG_PTR gdiplus = 0;
     Gdiplus::GdiplusStartupInput gdiplusInput;
     Gdiplus::GdiplusStartup(&gdiplus, &gdiplusInput, nullptr);
@@ -491,24 +607,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     wc.hbrBackground = HBRUSH(GetStockObject(BLACK_BRUSH));
     RegisterClassW(&wc);
 
-    std::wstring title = L"Text Watch";
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT size = {0, 0, S(440), S(424)};
+    std::wstring title = L"RR Raid Ping";
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT size = {0, 0, S(440), S(462)};
     AdjustWindowRect(&size, style, FALSE);
     g_main = CreateWindowExW(WS_EX_TOPMOST, L"ScanMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_main, 20 /* тёмный заголовок */, &dark, sizeof(dark));
-    control(L"STATIC", L"Text Watch", 0, 20, 14, 280, 32, 100, g_title);
-    control(L"STATIC", (L"версия " + widen(APP_VERSION)).c_str(), SS_RIGHT, 300, 24, 120, 20, 0);
-    control(L"STATIC", L"Что искать (каждая фраза с новой строки)", 0, 20, 58, 400, 20, 0);
-    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 20, 82, 400, 100, ID_EDIT);
-    SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(8), S(8)));
-    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 20, 196, 195, 40, ID_SELECT);
-    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 225, 196, 195, 40, ID_START);
-    g_status = control(L"STATIC", L"Выберите область и нажмите «Старт»", 0, 20, 250, 400, 76, 0);
-    control(L"STATIC", L"Настройки", 0, 20, 344, 400, 20, 0);
-    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 20, 372, 300, 30, ID_AUTORUN);
+    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 36, 116, 368, 84, ID_EDIT);
+    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 228, 202, 48, ID_SELECT);
+    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 228, 202, 48, ID_START);
+    g_status = control(L"STATIC", L"Выберите область и нажмите «Старт»", 0, 30, 318, 380, 52, 0);
+    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 396, 396, 44, ID_AUTORUN);
+    // перенос автозапуска, включённого под прежним названием
+    if (RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch") == ERROR_SUCCESS) setAutorun(true);
     g_autorun = autorunEnabled();
     if (g_autorun) setAutorun(true);  // обновляем путь, если exe переместили
     load();
