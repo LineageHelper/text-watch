@@ -24,13 +24,14 @@
 #include "faq.hpp"
 #include <uxtheme.h>
 
-enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT, ID_DECODER, ID_FAQ, ID_FAQTEXT };
+enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT, ID_DECODER, ID_FAQ, ID_FAQTEXT, ID_TEST, ID_TEST_PHRASE, ID_TEST_ALARM, ID_TEST_DECODER };
 enum { WM_FAIL = WM_APP + 1, WM_TRAY, WM_SHOWME, WM_UPDATED };
 enum { TIMER_UPDATE = 1 };
 static const UINT UPDATE_EVERY = 60 * 60 * 1000;  // проверка обновлений раз в час
 
 static HWND g_main, g_edit, g_start;
 static bool g_faq = false;  // открыта вкладка FAQ
+static std::atomic<bool> g_sendFailed{false};  // последняя отправка в Discord не прошла
 static RECT g_region = {};
 static std::thread g_worker;
 static std::atomic<bool> g_stop{false};
@@ -189,6 +190,27 @@ static std::wstring readNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI
     return best;
 }
 
+// Очередь отправки: если Discord не принял сообщение, повторяем, а не теряем.
+struct Pending {
+    std::string message, image;
+    int tries;
+    ULONGLONG at;
+};
+static std::vector<Pending> g_queue;  // только поток сканирования
+
+static void queue(const std::string& message, const std::string& image) {
+    g_queue.push_back({message, image, 0, 0});
+}
+
+static void flush(const std::wstring& hook) {
+    if (g_queue.empty() || GetTickCount64() < g_queue.front().at) return;
+    Pending& p = g_queue.front();
+    bool ok = discord::send(hook, p.message, p.image);
+    if (g_sendFailed.exchange(!ok) == ok) InvalidateRect(g_main, nullptr, FALSE);
+    if (ok || ++p.tries >= 5) g_queue.erase(g_queue.begin());
+    else p.at = GetTickCount64() + 10000;
+}
+
 // Значок ищется на всём основном мониторе; в Discord уходит ник и кусок экрана с плашкой.
 static void checkDecoder(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, const std::wstring& hook,
                          ULONGLONG& seen, ULONGLONG& sent) {
@@ -209,7 +231,7 @@ static void checkDecoder(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* en
     std::string image;
     if (!crop.empty()) image = discord::png(crop, around.right - around.left, around.bottom - around.top);
     std::wstring message = name.empty() ? L"декодер (ник не прочитан)" : L"декодер: " + name;
-    discord::send(hook, narrow(message), image);
+    queue(narrow(message), image);
 }
 
 // Чья база: ник с нижней плашки в левом углу основного монитора.
@@ -246,7 +268,9 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
     ULONGLONG decoderSeen = 0, decoderSent = 0;
     ULONGLONG alarmSeen = 0, alarmSent = 0;
     bool area = !IsRectEmpty(&region);
+    ULONGLONG textAt = 0;  // когда текст распознавали в последний раз
     while (!g_stop) {
+        flush(hook);
         if (watchDecoder) checkDecoder(ocr, hasLatin ? &latin : nullptr, hook, decoderSeen, decoderSent);
         auto px = area ? grab(region) : std::vector<uint8_t>();
         // значок атаки на базу в выбранной области
@@ -260,10 +284,12 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
                 auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
                 std::wstring name = ownNick(ocr, hasLatin ? &latin : nullptr, icon / double(alarm::TW));
                 std::wstring message = name.empty() ? L"базу атакуют! (ник не прочитан)" : L"базу атакуют: " + name;
-                discord::send(hook, narrow(message), image);
+                queue(narrow(message), image);
             }
         }
-        if (!px.empty() && !phrases.empty()) {
+        // значки проверяются каждую секунду, а распознавание текста тяжёлое: раз в 15 секунд
+        if (!px.empty() && !phrases.empty() && (!textAt || GetTickCount64() - textAt >= 15000)) {
+            textAt = GetTickCount64();
             std::vector<std::wstring> texts;
             for (auto& img : core::prepare(px.data(), region.right - region.left, region.bottom - region.top)) {
                 ocr.SetImage(img.px.data(), img.w, img.h, 1, img.w);
@@ -276,8 +302,8 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
                 for (auto& t : texts)
                     if (core::contains(t, phrase)) {
                         ULONGLONG now = GetTickCount64();
-                        // новое появление: фраза пропадала с экрана на 30 секунд
-                        bool appeared = !seen.count(phrase) || now - seen[phrase] > 30000;
+                        // новое появление: фразы не было две проверки подряд (35 секунд)
+                        bool appeared = !seen.count(phrase) || now - seen[phrase] > 35000;
                         seen[phrase] = now;
                         // одну и ту же фразу отправляем не чаще раза в минуту
                         if (appeared && (!sent.count(phrase) || now - sent[phrase] >= 60000)) {
@@ -288,7 +314,7 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
                     }
             if (!report.empty() && !hook.empty()) {
                 auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
-                discord::send(hook, report, image);
+                queue(report, image);
             }
         }
         for (int i = 0; i < 10 && !g_stop; ++i) Sleep(100);
@@ -304,6 +330,7 @@ static void stopScan() {
     g_stop = true;
     if (g_worker.joinable()) g_worker.join();
     SetWindowTextW(g_start, L"Старт");
+    SetThreadExecutionState(ES_CONTINUOUS);
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -320,6 +347,7 @@ static void startScan() {
     g_stop = false;
     g_worker = std::thread(scan, g_region, phrases, hook::url.open(), g_decoder);
     SetWindowTextW(g_start, L"Стоп");
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -509,7 +537,9 @@ static void paintMain(HWND h) {
     COLORREF state = on ? RGB(52, 199, 123) : MUTED;
     box(dc, rc(306, 24, 118, 28), S(13), PANEL, PANEL, state, 140);
     box(dc, rc(318, 34, 9, 9), S(4), state, state, state);
-    label(dc, on ? L"Работает" : L"Остановлено", rc(332, 24, 90, 28), g_small, state, DT_LEFT);
+    bool lost = on && g_sendFailed;
+    label(dc, lost ? L"Нет связи" : on ? L"Работает" : L"Остановлено", rc(332, 24, 90, 28), g_small,
+          lost ? RGB(232, 86, 106) : state, DT_LEFT);
 
     if (g_faq) {
         box(dc, rc(16, 76, 408, 332), S(14), PANEL, PANEL, LINE);
@@ -526,6 +556,18 @@ static void paintMain(HWND h) {
     DeleteObject(bmp);
     DeleteDC(dc);
     EndPaint(h, &ps);
+}
+
+// пробное сообщение; отправляется в отдельном потоке, чтобы окно не зависало
+static void sendTest(int id) {
+    std::wstring text = id == ID_TEST_PHRASE  ? L"ТЕСТ: претензия выиграла"
+                        : id == ID_TEST_ALARM ? L"ТЕСТ: базу атакуют: Игрок"
+                                              : L"ТЕСТ: декодер: Игрок";
+    std::thread([text, hook = std::wstring(hook::url.open())] {
+        bool ok = discord::send(hook, narrow(text), "");
+        MessageBoxW(nullptr, ok ? L"Тест отправлен в Discord." : L"Не отправлено. Проверьте интернет и вебхук.",
+                    L"RR Raid Ping", MB_TOPMOST | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    }).detach();
 }
 
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -621,7 +663,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (LOWORD(w) == ID_FAQ) {
             g_faq = !g_faq;
-            for (int id : {ID_EDIT, ID_SELECT, ID_START, ID_AUTORUN, ID_DECODER})
+            for (int id : {ID_EDIT, ID_SELECT, ID_START, ID_AUTORUN, ID_DECODER, ID_TEST})
                 ShowWindow(GetDlgItem(h, id), g_faq ? SW_HIDE : SW_SHOW);
             ShowWindow(GetDlgItem(h, ID_FAQTEXT), g_faq ? SW_SHOW : SW_HIDE);
             SetWindowTextW(HWND(l), g_faq ? L"Назад" : L"FAQ");
@@ -633,8 +675,20 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 stopScan();
             } else {
                 startScan();
+                if (g_worker.joinable()) ShowWindow(h, SW_HIDE);  // чтобы окно не закрывало область
             }
         }
+        if (LOWORD(w) == ID_TEST) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, ID_TEST_PHRASE, L"Фраза в чате");
+            AppendMenuW(menu, MF_STRING, ID_TEST_ALARM, L"Атака на базу");
+            AppendMenuW(menu, MF_STRING, ID_TEST_DECODER, L"Декодер");
+            POINT p;
+            GetCursorPos(&p);
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
+            DestroyMenu(menu);
+        }
+        if (LOWORD(w) >= ID_TEST_PHRASE && LOWORD(w) <= ID_TEST_DECODER) sendTest(LOWORD(w));
         return 0;
     case WM_FAIL:
         stopScan();
@@ -710,7 +764,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
 
     std::wstring title = L"RR Raid Ping";
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT size = {0, 0, S(440), S(424)};
+    RECT size = {0, 0, S(440), S(478)};
     AdjustWindowRect(&size, style, FALSE);
     g_main = CreateWindowExW(WS_EX_TOPMOST, L"ScanMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
@@ -721,6 +775,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 228, 202, 48, ID_START);
     control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 294, 396, 44, ID_AUTORUN);
     control(L"BUTTON", L"Следить за красным декодером", BS_OWNERDRAW | WS_TABSTOP, 22, 358, 396, 44, ID_DECODER);
+    control(L"BUTTON", L"Тест отправки в Discord", BS_OWNERDRAW | WS_TABSTOP, 14, 418, 412, 46, ID_TEST);
     control(L"BUTTON", L"FAQ", BS_OWNERDRAW | WS_TABSTOP, 232, 20, 68, 36, ID_FAQ);
     HWND faq = control(L"EDIT", FAQ_TEXT, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 30, 88, 384,
                        308, ID_FAQTEXT);
