@@ -22,9 +22,10 @@
 #include "hook.hpp"
 #include "update.hpp"
 #include "faq.hpp"
+#include "game.hpp"
 #include <uxtheme.h>
 
-enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT, ID_DECODER, ID_FAQ, ID_FAQTEXT, ID_TEST, ID_TEST_PHRASE, ID_TEST_ALARM, ID_TEST_DECODER };
+enum { ID_SELECT = 1, ID_START, ID_EDIT, ID_AUTORUN, ID_OPEN, ID_EXIT, ID_DECODER, ID_FAQ, ID_FAQTEXT, ID_TEST, ID_TEST_PHRASE, ID_TEST_ALARM, ID_TEST_DECODER, ID_MSTART, ID_MSTOP };
 enum { WM_FAIL = WM_APP + 1, WM_TRAY, WM_SHOWME, WM_UPDATED };
 enum { TIMER_UPDATE = 1 };
 static const UINT UPDATE_EVERY = 60 * 60 * 1000;  // проверка обновлений раз в час
@@ -47,7 +48,10 @@ static int g_dpi = 96;
 static HFONT g_font, g_bold, g_title, g_small;
 static HBRUSH g_bgBrush, g_panelBrush, g_fieldBrush;
 static bool g_autorun = false;
-static bool g_decoder = true;  // следить за красным декодером
+static const bool g_decoder = true;            // декодер отслеживается всегда
+static const wchar_t* const GAME_EXE = L"ROB RUN.exe";  // без запущенной игры не следим
+static std::atomic<bool> g_gameOn{true};
+static const wchar_t* const PHRASES[] = {L"Ваша база была атакована!"};  // вшитые фразы
 static HICON g_icon, g_smallIcon;
 static UINT g_taskbarCreated;
 static std::thread g_updater;
@@ -125,21 +129,11 @@ static std::wstring editText(HWND edit) {
 static void save() {
     std::ofstream(dataFile(L"region.txt").c_str())
         << g_region.left << ' ' << g_region.top << ' ' << g_region.right << ' ' << g_region.bottom;
-    std::ofstream(dataFile(L"decoder.txt").c_str()) << int(g_decoder);
-    std::ofstream(dataFile(L"phrases.txt").c_str(), std::ios::binary) << narrow(editText(g_edit));
 }
 
 static void load() {
     std::ifstream r(dataFile(L"region.txt").c_str());
     if (!(r >> g_region.left >> g_region.top >> g_region.right >> g_region.bottom)) g_region = {};
-    int on = 1;
-    if (std::ifstream(dataFile(L"decoder.txt").c_str()) >> on) g_decoder = on != 0;
-    std::ifstream p(dataFile(L"phrases.txt").c_str(), std::ios::binary);
-    std::stringstream ss;
-    ss << p.rdbuf();
-    std::wstring text = widen(ss.str());
-    if (text.empty()) text = L"Претензия выиграла\r\nКонфликт начнется";
-    SetWindowTextW(g_edit, text.c_str());
 }
 
 // Снимок области в BGRA.
@@ -270,7 +264,14 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
     bool area = !IsRectEmpty(&region);
     ULONGLONG textAt = 0;  // когда текст распознавали в последний раз
     while (!g_stop) {
+        bool gameOn = game::running(GAME_EXE);
+        if (g_gameOn.exchange(gameOn) != gameOn) InvalidateRect(g_main, nullptr, FALSE);
+        SetThreadExecutionState(gameOn ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED : ES_CONTINUOUS);
         flush(hook);
+        if (!gameOn) {
+            for (int i = 0; i < 30 && !g_stop; ++i) Sleep(100);
+            continue;
+        }
         if (watchDecoder) checkDecoder(ocr, hasLatin ? &latin : nullptr, hook, decoderSeen, decoderSent);
         auto px = area ? grab(region) : std::vector<uint8_t>();
         // значок атаки на базу в выбранной области
@@ -323,22 +324,18 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
 
 // окно с ошибкой: только когда что-то не получилось
 static void error(const wchar_t* text) {
-    MessageBoxW(g_main, text, L"RR Raid Ping", MB_OK | MB_ICONWARNING);
+    MessageBoxW(g_main, text, L"RR Raid Ping", MB_OK);
 }
 
 static void stopScan() {
     g_stop = true;
     if (g_worker.joinable()) g_worker.join();
     SetWindowTextW(g_start, L"Старт");
-    SetThreadExecutionState(ES_CONTINUOUS);
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
 static void startScan() {
-    std::vector<std::wstring> phrases;
-    std::wstringstream ss(editText(g_edit));
-    for (std::wstring line; std::getline(ss, line);)
-        if (!core::normalize(line).empty()) phrases.push_back(line);
+    std::vector<std::wstring> phrases(std::begin(PHRASES), std::end(PHRASES));
     if (!g_decoder && IsRectEmpty(&g_region)) {
         error(L"Выберите область");
         return;
@@ -347,7 +344,6 @@ static void startScan() {
     g_stop = false;
     g_worker = std::thread(scan, g_region, phrases, hook::url.open(), g_decoder);
     SetWindowTextW(g_start, L"Стоп");
-    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -519,6 +515,25 @@ static LRESULT CALLBACK hoverProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 // фон окна: шапка и карточки
+// картинка-пример, вшитая в программу
+static void drawExample(HDC dc, const RECT& r) {
+    static Gdiplus::Bitmap* image = [] {
+        HRSRC res = FindResourceW(nullptr, L"EXAMPLE", RT_RCDATA);
+        if (!res) return static_cast<Gdiplus::Bitmap*>(nullptr);
+        DWORD size = SizeofResource(nullptr, res);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
+        memcpy(GlobalLock(mem), LockResource(LoadResource(nullptr, res)), size);
+        GlobalUnlock(mem);
+        IStream* stream = nullptr;
+        CreateStreamOnHGlobal(mem, TRUE, &stream);
+        return new Gdiplus::Bitmap(stream);  // поток живёт, пока живёт картинка
+    }();
+    if (!image) return;
+    Gdiplus::Graphics g(dc);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.DrawImage(image, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top));
+}
+
 static void paintMain(HWND h) {
     PAINTSTRUCT ps;
     HDC screen = BeginPaint(h, &ps);
@@ -538,36 +553,26 @@ static void paintMain(HWND h) {
     box(dc, rc(306, 24, 118, 28), S(13), PANEL, PANEL, state, 140);
     box(dc, rc(318, 34, 9, 9), S(4), state, state, state);
     bool lost = on && g_sendFailed;
-    label(dc, lost ? L"Нет связи" : on ? L"Работает" : L"Остановлено", rc(332, 24, 90, 28), g_small,
+    label(dc, lost ? L"Нет связи" : on && !g_gameOn ? L"Ждёт игру" : on ? L"Работает" : L"Остановлено", rc(332, 24, 90, 28), g_small,
           lost ? RGB(232, 86, 106) : state, DT_LEFT);
 
     if (g_faq) {
-        box(dc, rc(16, 76, 408, 332), S(14), PANEL, PANEL, LINE);
+        box(dc, rc(16, 76, 408, 388), S(14), PANEL, PANEL, LINE);
     } else {
-    box(dc, rc(16, 76, 408, 142), S(14), PANEL, PANEL, LINE);
-    label(dc, L"ФРАЗЫ ДЛЯ ПОИСКА  ·  каждая с новой строки", rc(30, 84, 380, 22), g_small, MUTED, DT_LEFT);
-    box(dc, rc(28, 110, 384, 96), S(9), FIELD, FIELD, GetFocus() == g_edit ? ACCENT : LINE);
-
-    box(dc, rc(16, 288, 408, 56), S(14), PANEL, PANEL, LINE);
-    box(dc, rc(16, 352, 408, 56), S(14), PANEL, PANEL, LINE);
+        box(dc, rc(16, 148, 408, 52), S(14), PANEL, PANEL, LINE);
+        std::wstring info = IsRectEmpty(&g_region) ? L"Сначала выберите область"
+                            : game::running(GAME_EXE) ? L"Игра ROB RUN запущена"
+                                                      : L"Игра ROB RUN не запущена";
+        label(dc, info.c_str(), rc(30, 162, 380, 22), g_small, MUTED, DT_LEFT);
+        box(dc, rc(16, 212, 408, 252), S(14), PANEL, PANEL, LINE);
+        label(dc, L"ПРИМЕР ОБЛАСТИ", rc(30, 220, 380, 22), g_small, MUTED, DT_LEFT);
+        drawExample(dc, rc(75, 248, 290, 206));
     }
     BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
     EndPaint(h, &ps);
-}
-
-// пробное сообщение; отправляется в отдельном потоке, чтобы окно не зависало
-static void sendTest(int id) {
-    std::wstring text = id == ID_TEST_PHRASE  ? L"ТЕСТ: претензия выиграла"
-                        : id == ID_TEST_ALARM ? L"ТЕСТ: базу атакуют: Игрок"
-                                              : L"ТЕСТ: декодер: Игрок";
-    std::thread([text, hook = std::wstring(hook::url.open())] {
-        bool ok = discord::send(hook, narrow(text), "");
-        MessageBoxW(nullptr, ok ? L"Тест отправлен в Discord." : L"Не отправлено. Проверьте интернет и вебхук.",
-                    L"RR Raid Ping", MB_TOPMOST | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
-    }).detach();
 }
 
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -607,7 +612,11 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, ID_OPEN, L"Открыть");
-            AppendMenuW(menu, MF_STRING, ID_START, g_worker.joinable() ? L"Стоп" : L"Старт");
+            bool running = g_worker.joinable();
+            AppendMenuW(menu, MF_STRING | (running ? MF_CHECKED : 0), ID_MSTART, L"Старт");
+            AppendMenuW(menu, MF_STRING | (running ? 0 : MF_CHECKED), ID_MSTOP, L"Стоп");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (autorunEnabled() ? MF_CHECKED : 0), ID_AUTORUN, L"Автозапуск с Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, ID_EXIT, L"Выход");
             POINT p;
@@ -646,24 +655,13 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND:
         if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(h, nullptr, FALSE);
         if (LOWORD(w) == ID_OPEN) showMain();
+        if (LOWORD(w) == ID_MSTART && !g_worker.joinable()) startScan();
+        if (LOWORD(w) == ID_MSTOP && g_worker.joinable()) stopScan();
+        if (LOWORD(w) == ID_AUTORUN && !setAutorun(!autorunEnabled())) error(L"Не удалось изменить автозапуск");
         if (LOWORD(w) == ID_EXIT) DestroyWindow(h);
-        if (LOWORD(w) == ID_AUTORUN) {
-            if (setAutorun(!g_autorun)) g_autorun = !g_autorun;
-            else error(L"Не удалось изменить автозапуск");
-            InvalidateRect(HWND(l), nullptr, TRUE);
-        }
-        if (LOWORD(w) == ID_DECODER) {
-            g_decoder = !g_decoder;
-            save();
-            InvalidateRect(HWND(l), nullptr, TRUE);
-            if (g_worker.joinable()) {  // применяем сразу
-                stopScan();
-                startScan();
-            }
-        }
         if (LOWORD(w) == ID_FAQ) {
             g_faq = !g_faq;
-            for (int id : {ID_EDIT, ID_SELECT, ID_START, ID_AUTORUN, ID_DECODER, ID_TEST})
+            for (int id : {ID_SELECT, ID_START})
                 ShowWindow(GetDlgItem(h, id), g_faq ? SW_HIDE : SW_SHOW);
             ShowWindow(GetDlgItem(h, ID_FAQTEXT), g_faq ? SW_SHOW : SW_HIDE);
             SetWindowTextW(HWND(l), g_faq ? L"Назад" : L"FAQ");
@@ -674,21 +672,12 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_worker.joinable()) {
                 stopScan();
             } else {
+                if (!IsRectEmpty(&g_region)) {
+                    ShowWindow(h, SW_HIDE);  // чтобы окно не закрывало область
+                }
                 startScan();
-                if (g_worker.joinable()) ShowWindow(h, SW_HIDE);  // чтобы окно не закрывало область
             }
         }
-        if (LOWORD(w) == ID_TEST) {
-            HMENU menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, ID_TEST_PHRASE, L"Фраза в чате");
-            AppendMenuW(menu, MF_STRING, ID_TEST_ALARM, L"Атака на базу");
-            AppendMenuW(menu, MF_STRING, ID_TEST_DECODER, L"Декодер");
-            POINT p;
-            GetCursorPos(&p);
-            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
-            DestroyMenu(menu);
-        }
-        if (LOWORD(w) >= ID_TEST_PHRASE && LOWORD(w) <= ID_TEST_DECODER) sendTest(LOWORD(w));
         return 0;
     case WM_FAIL:
         stopScan();
@@ -770,25 +759,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_main, 20 /* тёмный заголовок */, &dark, sizeof(dark));
-    g_edit = control(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 36, 116, 368, 84, ID_EDIT);
-    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 228, 202, 48, ID_SELECT);
-    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 228, 202, 48, ID_START);
-    control(L"BUTTON", L"Запускать вместе с Windows", BS_OWNERDRAW | WS_TABSTOP, 22, 294, 396, 44, ID_AUTORUN);
-    control(L"BUTTON", L"Следить за красным декодером", BS_OWNERDRAW | WS_TABSTOP, 22, 358, 396, 44, ID_DECODER);
-    control(L"BUTTON", L"Тест отправки в Discord", BS_OWNERDRAW | WS_TABSTOP, 14, 418, 412, 46, ID_TEST);
+    control(L"BUTTON", L"Выбрать область", BS_OWNERDRAW | WS_TABSTOP, 14, 84, 202, 48, ID_SELECT);
+    g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 84, 202, 48, ID_START);
     control(L"BUTTON", L"FAQ", BS_OWNERDRAW | WS_TABSTOP, 232, 20, 68, 36, ID_FAQ);
     HWND faq = control(L"EDIT", FAQ_TEXT, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 30, 88, 384,
-                       308, ID_FAQTEXT);
+                       364, ID_FAQTEXT);
     SetWindowTheme(faq, L"DarkMode_Explorer", nullptr);  // тёмная полоса прокрутки
     ShowWindow(faq, SW_HIDE);
-    // перенос автозапуска, включённого под прежним названием
-    if (RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch") == ERROR_SUCCESS) setAutorun(true);
-    g_autorun = autorunEnabled();
-    if (g_autorun) setAutorun(true);  // обновляем путь, если exe переместили
+    // перенос автозапуска, включённого под прежним названием; путь обновляем, если exe переместили
+    if (RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"TextWatch") == ERROR_SUCCESS || autorunEnabled())
+        setAutorun(true);
     load();
     tray(NIM_ADD);
-    if (!wcsstr(args, L"--tray")) ShowWindow(g_main, show);  // автозапуск открывается сразу в трей
-    if (wcsstr(args, L"--scan")) startScan();                // продолжаем после обновления
+    // при запуске сидим в трее; окно открываем сами, только пока программа не настроена
+    if (IsRectEmpty(&g_region)) ShowWindow(g_main, show);
+    if (!IsRectEmpty(&g_region)) startScan();
     SetTimer(g_main, TIMER_UPDATE, UPDATE_EVERY, nullptr);
 
     MSG msg;
