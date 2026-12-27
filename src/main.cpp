@@ -133,7 +133,12 @@ static void save() {
 
 static void load() {
     std::ifstream r(dataFile(L"region.txt").c_str());
-    if (!(r >> g_region.left >> g_region.top >> g_region.right >> g_region.bottom)) g_region = {};
+    if (!(r >> g_region.left >> g_region.top >> g_region.right >> g_region.bottom)) {
+        g_region = {};
+        // область по умолчанию для Full HD: левая полоса с чатом, плашкой и значками
+        if (GetSystemMetrics(SM_CXSCREEN) == 1920 && GetSystemMetrics(SM_CYSCREEN) == 1080)
+            g_region = {0, 0, 567, 1080};
+    }
 }
 
 // Снимок области в BGRA.
@@ -531,7 +536,9 @@ static void drawExample(HDC dc, const RECT& r) {
     if (!image) return;
     Gdiplus::Graphics g(dc);
     g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    g.DrawImage(image, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top));
+    int height = r.bottom - r.top;
+    int width = int(height * double(image->GetWidth()) / image->GetHeight());
+    g.DrawImage(image, int((r.left + r.right - width) / 2), int(r.top), width, height);
 }
 
 static void paintMain(HWND h) {
@@ -557,16 +564,17 @@ static void paintMain(HWND h) {
           lost ? RGB(232, 86, 106) : state, DT_LEFT);
 
     if (g_faq) {
-        box(dc, rc(16, 76, 408, 388), S(14), PANEL, PANEL, LINE);
+        box(dc, rc(16, 76, 408, 530), S(14), PANEL, PANEL, LINE);
+        drawExample(dc, rc(30, 346, 380, 250));
     } else {
         box(dc, rc(16, 148, 408, 52), S(14), PANEL, PANEL, LINE);
         std::wstring info = IsRectEmpty(&g_region) ? L"Сначала выберите область"
                             : game::running(GAME_EXE) ? L"Игра ROB RUN запущена"
                                                       : L"Игра ROB RUN не запущена";
         label(dc, info.c_str(), rc(30, 162, 380, 22), g_small, MUTED, DT_LEFT);
-        box(dc, rc(16, 212, 408, 252), S(14), PANEL, PANEL, LINE);
+        box(dc, rc(16, 212, 408, 394), S(14), PANEL, PANEL, LINE);
         label(dc, L"ПРИМЕР ОБЛАСТИ", rc(30, 220, 380, 22), g_small, MUTED, DT_LEFT);
-        drawExample(dc, rc(75, 248, 290, 206));
+        drawExample(dc, rc(30, 246, 380, 348));
     }
     BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
@@ -753,7 +761,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
 
     std::wstring title = L"RR Raid Ping";
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT size = {0, 0, S(440), S(478)};
+    RECT size = {0, 0, S(440), S(620)};
     AdjustWindowRect(&size, style, FALSE);
     g_main = CreateWindowExW(WS_EX_TOPMOST, L"ScanMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              size.right - size.left, size.bottom - size.top, nullptr, nullptr, inst, nullptr);
@@ -763,7 +771,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     g_start = control(L"BUTTON", L"Старт", BS_OWNERDRAW | WS_TABSTOP, 224, 84, 202, 48, ID_START);
     control(L"BUTTON", L"FAQ", BS_OWNERDRAW | WS_TABSTOP, 232, 20, 68, 36, ID_FAQ);
     HWND faq = control(L"EDIT", FAQ_TEXT, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 30, 88, 384,
-                       364, ID_FAQTEXT);
+                       250, ID_FAQTEXT);
     SetWindowTheme(faq, L"DarkMode_Explorer", nullptr);  // тёмная полоса прокрутки
     ShowWindow(faq, SW_HIDE);
     // перенос автозапуска, включённого под прежним названием; путь обновляем, если exe переместили
