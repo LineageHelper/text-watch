@@ -210,29 +210,6 @@ static void flush(const std::wstring& hook) {
     else p.at = GetTickCount64() + 10000;
 }
 
-// Значок ищется на всём основном мониторе; в Discord уходит ник и кусок экрана с плашкой.
-static void checkDecoder(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, const std::wstring& hook,
-                         ULONGLONG& seen, ULONGLONG& sent) {
-    RECT screen = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    auto px = grab(screen);
-    int x = 0, y = 0, width = 0;
-    if (px.empty() || !decoder::find(px.data(), screen.right, screen.bottom, x, y, width)) return;
-    ULONGLONG now = GetTickCount64();
-    bool appeared = !seen || now - seen > 30000;  // как у фраз: пропадал на 30 секунд
-    seen = now;
-    if (!appeared || (sent && now - sent < 60000) || hook.empty()) return;
-    sent = now;
-    double k = width / double(decoder::TW);
-    std::wstring name = readNick(rus, eng, screen, nick::area(x, y, k));
-    RECT around = {std::max(0, x - int(470 * k)), std::max(0, y - int(60 * k)),
-                   std::min(int(screen.right), x + int(50 * k)), std::min(int(screen.bottom), y + int(45 * k))};
-    auto crop = grab(around);
-    std::string image;
-    if (!crop.empty()) image = discord::png(crop, around.right - around.left, around.bottom - around.top);
-    std::wstring message = name.empty() ? L"декодер (ник не прочитан)" : L"декодер: " + name;
-    queue(narrow(message), image);
-}
-
 // Чья база: ник с нижней плашки в левом углу основного монитора.
 static std::wstring ownNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, double k) {
     RECT screen = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -243,6 +220,36 @@ static std::wstring ownNick(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI*
         if (!name.empty()) return name;
     }
     return L"";
+}
+
+// Оба значка означают одно: атакуют базу владельца ника. Сигнал общий, не чаще раза в 10 минут.
+static const ULONGLONG RAID_PAUSE = 10 * 60 * 1000;
+
+static bool raidDue(ULONGLONG sent) { return !sent || GetTickCount64() - sent >= RAID_PAUSE; }
+
+static void raid(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, double k, const std::string& image,
+                 ULONGLONG& sent) {
+    sent = GetTickCount64();
+    std::wstring name = ownNick(rus, eng, k);  // ник всегда с нижней плашки
+    std::wstring message = name.empty() ? L"базу атакуют! (ник не прочитан)" : L"базу атакуют: " + name;
+    queue(narrow(message), image);
+}
+
+// Красный декодер ищется на всём основном мониторе; в Discord уходит кусок экрана вокруг значка.
+static void checkDecoder(tesseract::TessBaseAPI& rus, tesseract::TessBaseAPI* eng, const std::wstring& hook,
+                         ULONGLONG& sent) {
+    if (hook.empty() || !raidDue(sent)) return;
+    RECT screen = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    auto px = grab(screen);
+    int x = 0, y = 0, width = 0;
+    if (px.empty() || !decoder::find(px.data(), screen.right, screen.bottom, x, y, width)) return;
+    double k = width / double(decoder::TW);
+    RECT around = {std::max(0, x - int(470 * k)), std::max(0, y - int(60 * k)),
+                   std::min(int(screen.right), x + int(50 * k)), std::min(int(screen.bottom), y + int(45 * k))};
+    auto crop = grab(around);
+    std::string image;
+    if (!crop.empty()) image = discord::png(crop, around.right - around.left, around.bottom - around.top);
+    raid(rus, eng, k, image, sent);
 }
 
 static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring hook, bool watchDecoder) {
@@ -264,8 +271,7 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
                                          nullptr, 0, nullptr, nullptr, false, nullptr) == 0;
     std::map<std::wstring, ULONGLONG> seen;  // когда фраза последний раз была на экране
     std::map<std::wstring, ULONGLONG> sent;  // когда её последний раз отправляли
-    ULONGLONG decoderSeen = 0, decoderSent = 0;
-    ULONGLONG alarmSeen = 0, alarmSent = 0;
+    ULONGLONG raidSent = 0;  // общий для обоих значков атаки
     bool area = !IsRectEmpty(&region);
     ULONGLONG textAt = 0;  // когда текст распознавали в последний раз
     while (!g_stop) {
@@ -277,21 +283,14 @@ static void scan(RECT region, std::vector<std::wstring> phrases, std::wstring ho
             for (int i = 0; i < 30 && !g_stop; ++i) Sleep(100);
             continue;
         }
-        if (watchDecoder) checkDecoder(ocr, hasLatin ? &latin : nullptr, hook, decoderSeen, decoderSent);
+        if (watchDecoder) checkDecoder(ocr, hasLatin ? &latin : nullptr, hook, raidSent);
         auto px = area ? grab(region) : std::vector<uint8_t>();
         // значок атаки на базу в выбранной области
         int icon = 0;
-        if (!px.empty() && alarm::find(px.data(), region.right - region.left, region.bottom - region.top, icon)) {
-            ULONGLONG now = GetTickCount64();
-            bool appeared = !alarmSeen || now - alarmSeen > 30000;  // как у фраз: пропадал на 30 секунд
-            alarmSeen = now;
-            if (appeared && (!alarmSent || now - alarmSent >= 60000) && !hook.empty()) {
-                alarmSent = now;
-                auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
-                std::wstring name = ownNick(ocr, hasLatin ? &latin : nullptr, icon / double(alarm::TW));
-                std::wstring message = name.empty() ? L"базу атакуют! (ник не прочитан)" : L"базу атакуют: " + name;
-                queue(narrow(message), image);
-            }
+        if (!px.empty() && !hook.empty() && raidDue(raidSent) &&
+            alarm::find(px.data(), region.right - region.left, region.bottom - region.top, icon)) {
+            auto image = discord::png(px, region.right - region.left, region.bottom - region.top);
+            raid(ocr, hasLatin ? &latin : nullptr, icon / double(alarm::TW), image, raidSent);
         }
         // значки проверяются каждую секунду, а распознавание текста тяжёлое: раз в 15 секунд
         if (!px.empty() && !phrases.empty() && (!textAt || GetTickCount64() - textAt >= 15000)) {
